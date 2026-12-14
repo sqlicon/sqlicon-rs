@@ -335,3 +335,29 @@ async fn test_live_savepoint_with_non_ascii_name() {
         "rollback to the savepoint must undo the second insert"
     );
 }
+/// Batch items behave like libsqli's `sqli_query`: a SELECT item runs through a cursor
+/// (before, it failed with -260), and an empty item is reported as an error, not a success.
+#[tokio::test]
+async fn test_live_batch_select_and_empty_items() {
+    let host = std::env::var("INFORMIX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let params = ConnectParams::new(&host, "9089", "ol_iep")
+        .database("sqli_log_test")
+        .credentials("admin", "admin")
+        .locales("de_DE.1252", "de_DE.1252");
+    let mut conn = match Connection::connect(params).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Skipping live batch test: cannot connect to engine ({e})");
+            return;
+        }
+    };
+    let batch = conn
+        .execute_batch(&["SELECT tabid FROM systables WHERE tabid <= 3", "  "])
+        .await
+        .expect("batch");
+    assert_eq!(batch.items.len(), 2);
+    assert!(batch.items[0].status.is_ok(), "{:?}", batch.items[0].status);
+    assert_eq!(batch.items[0].rows_affected, 3);
+    assert!(batch.items[1].status.is_err(), "empty item must fail");
+    assert!(!conn.in_batch(), "batch must be closed afterwards");
+}

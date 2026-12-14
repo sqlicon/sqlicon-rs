@@ -2459,6 +2459,12 @@ impl Connection {
         self.in_transaction
     }
 
+    /// Returns `true` between a successful [`batch_begin`](Self::batch_begin) and
+    /// [`batch_end`](Self::batch_end) (libsqli `sqli_in_batch`).
+    pub fn in_batch(&self) -> bool {
+        self.in_batch
+    }
+
     /// Get current autocommit mode (default true).
     pub fn autocommit(&self) -> bool {
         self.autocommit
@@ -2682,8 +2688,15 @@ impl Connection {
     }
 
     /// Begins a batch execution block using Informix `SQ_BATCHSTART` (opcode 101).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if a batch is already active (batches do not nest,
+    /// as in libsqli), and an I/O error if sending fails.
     pub async fn batch_begin(&mut self) -> Result<()> {
         self.ensure_not_discarded()?;
+        if self.in_batch {
+            return Err(Error::InvalidState("batch already active".into()));
+        }
         let mut pkt = BytesMut::with_capacity(4);
         pkt.put_u16(Opcode::Batchstart as u16);
         self.stream.write_all(&pkt).await?;
@@ -2693,8 +2706,15 @@ impl Connection {
     }
 
     /// Ends a batch execution block using Informix `SQ_BATCHEND` (opcode 102).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if no batch is active, and an I/O error if sending
+    /// fails.
     pub async fn batch_end(&mut self) -> Result<()> {
         self.ensure_not_discarded()?;
+        if !self.in_batch {
+            return Err(Error::InvalidState("no active batch".into()));
+        }
         let mut pkt = BytesMut::with_capacity(4);
         pkt.put_u16(Opcode::Batchend as u16);
         self.stream.write_all(&pkt).await?;
@@ -2726,32 +2746,48 @@ impl Connection {
 
         let mut items = Vec::with_capacity(sql_statements.len());
         for &sql in sql_statements {
-            if sql.trim().is_empty() {
-                items.push(BatchItemResult {
+            let outcome = if sql.trim().is_empty() {
+                Err(Error::InvalidArgument("empty SQL statement".into()))
+            } else {
+                self.execute_batch_item(sql).await
+            };
+            items.push(match outcome {
+                Ok(rows_affected) => BatchItemResult {
                     status: Ok(()),
+                    rows_affected,
+                },
+                Err(e) => BatchItemResult {
+                    status: Err(e),
                     rows_affected: 0,
-                });
-                continue;
-            }
-
-            match self.execute(sql).await {
-                Ok(result) => {
-                    items.push(BatchItemResult {
-                        status: Ok(()),
-                        rows_affected: result.rows_affected,
-                    });
-                }
-                Err(e) => {
-                    items.push(BatchItemResult {
-                        status: Err(e),
-                        rows_affected: 0,
-                    });
-                }
-            }
+                },
+            });
         }
 
         self.batch_end().await?;
         Ok(BatchResult { items })
+    }
+
+    /// Runs one batch item like libsqli's `sqli_query`: a statement that returns rows goes
+    /// through a cursor (an `SQ_EXECUTE` of a SELECT fails with -260), anything else is
+    /// executed. Returns the rows affected or fetched.
+    async fn execute_batch_item(&mut self, sql: &str) -> Result<i64> {
+        let stmt = self.prepare(sql).await?;
+        let outcome = if stmt.is_query() {
+            self.query_stmt(&stmt, &[]).await.map(|r| r.rows_affected)
+        } else {
+            self.execute_stmt(&stmt, &[]).await.map(|r| r.rows_affected)
+        };
+        match outcome {
+            Ok(rows) => {
+                self.close_statement(stmt.id()).await?;
+                Ok(rows)
+            }
+            Err(err) => {
+                // Best-effort release; the execution error takes precedence.
+                let _ = self.close_statement(stmt.id()).await;
+                Err(err)
+            }
+        }
     }
 
     /// Executes a prepared DML statement with multiple parameter sets (parameter batching).
@@ -3971,6 +4007,38 @@ pub(crate) mod protocol_hardening_tests {
         let name = "s".repeat(70_000);
         let err = conn.savepoint_release(&name).await.unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn batches_do_not_nest_and_end_requires_an_active_batch() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let err = conn.batch_end().await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidState(_)),
+            "end without begin: {err:?}"
+        );
+
+        conn.batch_begin().await.unwrap();
+        let err = conn.batch_begin().await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidState(_)),
+            "nested begin: {err:?}"
+        );
+        conn.batch_end().await.unwrap();
+
+        // Exactly one SQ_BATCHSTART and one SQ_BATCHEND reached the server.
+        let mut sent = [0u8; 4];
+        server_io.read_exact(&mut sent).await.unwrap();
+        let start = (Opcode::Batchstart as u16).to_be_bytes();
+        let end = (Opcode::Batchend as u16).to_be_bytes();
+        assert_eq!(sent, [start[0], start[1], end[0], end[1]]);
+        drop(conn);
+        let mut rest = Vec::new();
+        server_io.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "unexpected extra requests: {rest:?}");
     }
 
     #[test]
