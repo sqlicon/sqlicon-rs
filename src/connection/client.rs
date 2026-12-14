@@ -2597,8 +2597,13 @@ impl Connection {
     /// Ensures a transaction is active before a savepoint set/release/rollback is sent,
     /// matching `libsqli`'s `savepoint_send_core` guard (applied uniformly to all three
     /// savepoint operations): auto-begins when not in autocommit, otherwise errors.
-    async fn ensure_savepoint_txn(&mut self) -> Result<()> {
+    async fn ensure_savepoint_txn(&mut self, name: &str) -> Result<()> {
         self.ensure_not_discarded()?;
+        if name.is_empty() {
+            return Err(Error::InvalidArgument(
+                "savepoint name must not be empty".into(),
+            ));
+        }
         if !self.in_transaction {
             if !self.autocommit {
                 self.begin().await?;
@@ -2611,6 +2616,45 @@ impl Connection {
         Ok(())
     }
 
+    /// Sends one savepoint request (`opcode`, name, optional unique flag, `SQ_EOT`) and reads
+    /// the reply, like libsqli's `savepoint_send_core`. The name is converted to the
+    /// database code set and its length must fit the 16-bit wire field.
+    async fn send_savepoint(
+        &mut self,
+        opcode: Opcode,
+        name: &str,
+        unique: Option<bool>,
+    ) -> Result<()> {
+        self.ensure_savepoint_txn(name).await?;
+
+        let encoded =
+            crate::types::charset::encode_string_to_db(name, Some(&self.params.db_locale))?;
+        let name_len = u16::try_from(encoded.len()).map_err(|_| {
+            Error::InvalidArgument(format!(
+                "savepoint name is {} bytes in the database code set, at most 65535 allowed",
+                encoded.len()
+            ))
+        })?;
+
+        let mut pkt = BytesMut::with_capacity(encoded.len().saturating_add(10));
+        pkt.put_u16(opcode as u16);
+        pkt.put_u16(name_len);
+        pkt.put_slice(&encoded);
+        if encoded.len() % 2 != 0 {
+            pkt.put_u8(0);
+        }
+        if let Some(unique) = unique {
+            pkt.put_u16(u16::from(unique));
+        }
+        pkt.put_u16(Opcode::Eot as u16);
+
+        self.stream.write_all(&pkt).await?;
+        self.stream.flush().await?;
+
+        let _ = self.dispatch_turn(TurnResult::default()).await?;
+        Ok(())
+    }
+
     /// Creates a transaction savepoint with the given name.
     ///
     /// Uses native wire opcode `SQ_SQLISETSVPT`.
@@ -2619,67 +2663,22 @@ impl Connection {
     /// * `name` - Identifier for the savepoint.
     /// * `unique` - Whether the savepoint name must be unique within the transaction.
     pub async fn savepoint_set(&mut self, name: &str, unique: bool) -> Result<()> {
-        self.ensure_savepoint_txn().await?;
-
-        let mut pkt = BytesMut::with_capacity(16 + name.len());
-        pkt.put_u16(Opcode::Sqlisetsvpt as u16);
-        pkt.put_u16(name.len() as u16);
-        pkt.put_slice(name.as_bytes());
-        if name.len() % 2 != 0 {
-            pkt.put_u8(0);
-        }
-        pkt.put_u16(if unique { 1 } else { 0 });
-        pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&pkt).await?;
-        self.stream.flush().await?;
-
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
-        Ok(())
+        self.send_savepoint(Opcode::Sqlisetsvpt, name, Some(unique))
+            .await
     }
 
     /// Releases a transaction savepoint previously established with [`savepoint_set`](Self::savepoint_set).
     ///
     /// Uses native wire opcode `SQ_SQLIRELSVPT`.
     pub async fn savepoint_release(&mut self, name: &str) -> Result<()> {
-        self.ensure_savepoint_txn().await?;
-
-        let mut pkt = BytesMut::with_capacity(16 + name.len());
-        pkt.put_u16(Opcode::Sqlirelsvpt as u16);
-        pkt.put_u16(name.len() as u16);
-        pkt.put_slice(name.as_bytes());
-        if name.len() % 2 != 0 {
-            pkt.put_u8(0);
-        }
-        pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&pkt).await?;
-        self.stream.flush().await?;
-
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
-        Ok(())
+        self.send_savepoint(Opcode::Sqlirelsvpt, name, None).await
     }
 
     /// Rolls back changes to a transaction savepoint previously established with [`savepoint_set`](Self::savepoint_set).
     ///
     /// Uses native wire opcode `SQ_SQLIRBACKSVPT`.
     pub async fn savepoint_rollback(&mut self, name: &str) -> Result<()> {
-        self.ensure_savepoint_txn().await?;
-
-        let mut pkt = BytesMut::with_capacity(16 + name.len());
-        pkt.put_u16(Opcode::Sqlirbacksvpt as u16);
-        pkt.put_u16(name.len() as u16);
-        pkt.put_slice(name.as_bytes());
-        if name.len() % 2 != 0 {
-            pkt.put_u8(0);
-        }
-        pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&pkt).await?;
-        self.stream.flush().await?;
-
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
-        Ok(())
+        self.send_savepoint(Opcode::Sqlirbacksvpt, name, None).await
     }
 
     /// Begins a batch execution block using Informix `SQ_BATCHSTART` (opcode 101).
@@ -3930,6 +3929,48 @@ pub(crate) mod protocol_hardening_tests {
         conn.stream = SqliStream::from_unix_stream(client_io);
         run_execute_stmt(&mut conn, server_io, STMT_ROLLBACK_WORK).await;
         assert!(!conn.in_transaction(), "ROLLBACK WORK");
+    }
+
+    #[tokio::test]
+    async fn savepoint_rejects_empty_name_before_any_request() {
+        let (client_io, _server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.in_transaction = true;
+        // No server reply is scripted: sending anything would end in an I/O error instead.
+        let err = conn.savepoint_set("", false).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn savepoint_name_is_sent_in_the_database_code_set() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut params = ConnectParams::default();
+        params.db_locale = "de_DE.8859-1".into();
+        let mut conn = make_mock_connection(client_io, params, true);
+        conn.in_transaction = true;
+
+        let eot = (Opcode::Eot as u16).to_be_bytes();
+        server_io.write_all(&eot).await.unwrap();
+        conn.savepoint_set("spä", true).await.unwrap();
+
+        // opcode, len=3, "sp" + 0xE4 (ISO-8859-1), pad, unique=1, EOT
+        let mut req = [0u8; 12];
+        server_io.read_exact(&mut req).await.unwrap();
+        let op = (Opcode::Sqlisetsvpt as u16).to_be_bytes();
+        let eot = Opcode::Eot as u8;
+        let expected = [op[0], op[1], 0, 3, b's', b'p', 0xE4, 0, 0, 1, 0, eot];
+        assert_eq!(req, expected);
+    }
+
+    #[tokio::test]
+    async fn savepoint_rejects_name_longer_than_the_wire_field() {
+        let (client_io, _server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.in_transaction = true;
+        let name = "s".repeat(70_000);
+        let err = conn.savepoint_release(&name).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "got {err:?}");
     }
 
     #[test]

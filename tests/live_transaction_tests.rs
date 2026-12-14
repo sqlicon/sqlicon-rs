@@ -285,3 +285,53 @@ async fn test_live_insert_cursor_inside_transaction() {
         .await
         .expect("drop");
 }
+/// Savepoint names are sent in the database code set: a non-ASCII name set, rolled back to
+/// and released in a de_DE.1252 database must refer to the same savepoint each time.
+#[tokio::test]
+async fn test_live_savepoint_with_non_ascii_name() {
+    let host = std::env::var("INFORMIX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let params = ConnectParams::new(&host, "9089", "ol_iep")
+        .database("sqli_log_test")
+        .credentials("admin", "admin")
+        .locales("de_DE.1252", "de_DE.1252");
+    let mut conn = match Connection::connect(params).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Skipping live savepoint test: cannot connect to engine ({e})");
+            return;
+        }
+    };
+    let tbl = format!("test_svpt_{}", std::process::id());
+    let _ = conn.execute(&format!("DROP TABLE {tbl}")).await;
+    conn.execute(&format!("CREATE TABLE {tbl} (id INT)"))
+        .await
+        .expect("create table");
+
+    let result = async {
+        conn.begin().await?;
+        conn.execute(&format!("INSERT INTO {tbl} VALUES (1)"))
+            .await?;
+        conn.savepoint_set("sp_ä", false).await?;
+        conn.execute(&format!("INSERT INTO {tbl} VALUES (2)"))
+            .await?;
+        conn.savepoint_rollback("sp_ä").await?;
+        conn.savepoint_release("sp_ä").await?;
+        conn.commit().await
+    }
+    .await;
+    if conn.in_transaction() {
+        let _ = conn.rollback().await; // Leave the table droppable if a step failed.
+    }
+    let rows = conn
+        .query(&format!("SELECT COUNT(*) FROM {tbl}"))
+        .await
+        .expect("count");
+    let _ = conn.execute(&format!("DROP TABLE {tbl}")).await;
+
+    result.expect("savepoint sequence");
+    let count = rows.rows[0].get_display_value(0).unwrap();
+    assert_eq!(
+        count, "1",
+        "rollback to the savepoint must undo the second insert"
+    );
+}
