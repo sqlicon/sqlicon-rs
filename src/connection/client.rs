@@ -67,6 +67,19 @@ fn starts_implicit_transaction(statement_type: u16) -> bool {
     matches!(statement_type, 2..=8 | 32 | 33 | 56)
 }
 
+/// Combines the CONACC capability words with the feature bits negotiated via `SQ_PROTOCOLS`.
+fn merge_protocol_capabilities(
+    conacc: ServerCapabilities,
+    protocols: ServerCapabilities,
+) -> ServerCapabilities {
+    ServerCapabilities {
+        cap_1: conacc.cap_1,
+        cap_2: conacc.cap_2,
+        cap_3: conacc.cap_3,
+        ..protocols
+    }
+}
+
 /// Minimum fetch buffer size sent in `SQ_NFETCH`/`SQ_SFETCH` requests, matching `libsqli`.
 const MIN_FETCH_BUF_SIZE: u32 = 1024;
 /// Maximum fetch buffer size when the server did not negotiate `remove_64k_limit`.
@@ -420,12 +433,11 @@ impl Connection {
         }
         let proto_len = stream.read_u16().await? as usize;
         let proto_bytes = stream.read_bytes(proto_len).await?;
-        let server_caps = ServerCapabilities::parse_protocols(&proto_bytes);
-        caps.has_pam = server_caps.has_pam;
-        caps.remove_64k_limit = server_caps.remove_64k_limit;
-        caps.extended_describe = server_caps.extended_describe;
-        caps.large_tuple_mode = server_caps.large_tuple_mode;
-        caps.long_row_id = server_caps.long_row_id;
+        // Take every negotiated SQ_PROTOCOLS bit; only the CONACC capability words come from
+        // the earlier handshake step. Copying a subset left named_parameters and
+        // narrow_tuple at false, so SQ_IDESCRIBE was misparsed on servers that negotiate
+        // named parameters.
+        caps = merge_protocol_capabilities(caps, ServerCapabilities::parse_protocols(&proto_bytes));
 
         // Drain padding if length was odd
         if proto_len % 2 != 0 {
@@ -4039,6 +4051,19 @@ pub(crate) mod protocol_hardening_tests {
         let mut rest = Vec::new();
         server_io.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty(), "unexpected extra requests: {rest:?}");
+    }
+
+    #[test]
+    fn negotiated_protocol_bits_are_all_kept() {
+        // SQ_PROTOCOLS reply of the Informix 14.10 test servers.
+        let reply = b"\xbd\xbe\x9f\xfe\x7f\xbf\xff\xef\xf9";
+        let mut conacc = ServerCapabilities::default();
+        conacc.cap_1 = 316;
+        let caps = merge_protocol_capabilities(conacc, ServerCapabilities::parse_protocols(reply));
+        assert_eq!(caps.cap_1, 316, "CONACC word must survive");
+        assert!(caps.named_parameters, "named parameters negotiated");
+        assert!(!caps.narrow_tuple, "wide tuples negotiated");
+        assert!(caps.has_pam && caps.remove_64k_limit && caps.extended_describe);
     }
 
     #[test]
