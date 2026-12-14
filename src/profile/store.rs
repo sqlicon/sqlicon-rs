@@ -33,6 +33,10 @@ pub struct Profile {
     /// the profile was copied to another machine, or the key material
     /// changed). Distinguishes "decrypt failed" from "no password stored".
     pub password_decrypt_error: Option<String>,
+    /// The stored `password_enc` ciphertext when it could not be decrypted. Saving writes it
+    /// back unchanged unless a new `password` was set, so a profile copied from another
+    /// machine keeps its password instead of losing it on the next save.
+    pub(crate) undecryptable_password_enc: Option<String>,
 }
 
 impl fmt::Debug for Profile {
@@ -52,6 +56,10 @@ impl fmt::Debug for Profile {
             .field("ssl_verify_peer", &self.ssl_verify_peer)
             .field("ssl_ca_file", &self.ssl_ca_file)
             .field("password_decrypt_error", &self.password_decrypt_error)
+            .field(
+                "undecryptable_password_enc",
+                &self.undecryptable_password_enc.as_ref().map(|_| REDACTED),
+            )
             .finish()
     }
 }
@@ -117,6 +125,42 @@ impl Profile {
 pub struct ProfileStore {
     pub default_name: Option<String>,
     pub profiles: BTreeMap<String, Profile>,
+}
+
+/// Replaces `path` with `content` without ever exposing a partly written or
+/// world-readable file (see [`ProfileStore::save_to_path`]).
+fn write_atomically(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let file_name = path.file_name().ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "profile store path has no file name: {}",
+            path.display()
+        ))
+    })?;
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let written = options.open(&tmp_path).and_then(|mut file| {
+        file.write_all(content)?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| fs::rename(&tmp_path, path));
+    if result.is_err() {
+        // Best effort: the temporary file may not exist (open failed) and the original
+        // error is the one worth reporting.
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result.map_err(Error::Io)
 }
 
 impl ProfileStore {
@@ -205,10 +249,14 @@ impl ProfileStore {
                         if version >= 2 && !kdf_method.is_empty() && kdf_method != "uuid_uid_v1" {
                             profile.password_decrypt_error =
                                 Some(format!("unsupported key-derivation method '{kdf_method}'"));
+                            profile.undecryptable_password_enc = Some(value.to_string());
                         } else {
                             match decrypt_profile_secret(value) {
                                 Ok(plain) => profile.password = Some(plain),
-                                Err(e) => profile.password_decrypt_error = Some(e.to_string()),
+                                Err(e) => {
+                                    profile.password_decrypt_error = Some(e.to_string());
+                                    profile.undecryptable_password_enc = Some(value.to_string());
+                                }
                             }
                         }
                     }
@@ -249,7 +297,19 @@ impl ProfileStore {
         self.save_to_path(&file_path)
     }
 
+    /// Writes the store to `file_path`.
+    ///
+    /// The file is replaced atomically: the content goes to a temporary file in the same
+    /// directory (created with mode `0600` on Unix, so the secrets are never readable by
+    /// others), is flushed to disk and then renamed over `file_path`. A failure at any step
+    /// leaves the previous file untouched.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] if a profile name or value cannot be stored in
+    /// the line-based format (empty name, `=` in a name, or a line break anywhere), and
+    /// [`Error::Io`] if writing fails.
     pub fn save_to_path(&self, file_path: &Path) -> Result<()> {
+        self.validate_storable()?;
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent).map_err(Error::Io)?;
         }
@@ -280,6 +340,8 @@ impl ProfileStore {
             if let Some(ref v) = p.password {
                 let enc = encrypt_profile_secret(v)?;
                 out.push_str(&format!("profile.{name}.password_enc={enc}\n"));
+            } else if let Some(ref enc) = p.undecryptable_password_enc {
+                out.push_str(&format!("profile.{name}.password_enc={enc}\n"));
             }
             if let Some(ref v) = p.client_locale {
                 out.push_str(&format!("profile.{name}.client_locale={v}\n"));
@@ -298,14 +360,48 @@ impl ProfileStore {
             }
         }
 
-        fs::write(file_path, out).map_err(Error::Io)?;
+        let result = write_atomically(file_path, out.as_bytes());
+        out.zeroize();
+        result
+    }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(file_path, fs::Permissions::from_mode(0o600));
+    /// Checks that every profile can be written and read back unchanged: the format is one
+    /// `profile.<name>.<field>=<value>` line per field, so names must be non-empty and free
+    /// of `=` and line breaks, and values must be free of line breaks.
+    fn validate_storable(&self) -> Result<()> {
+        fn has_line_break(s: &str) -> bool {
+            s.contains(['\n', '\r'])
         }
-
+        if self.default_name.as_deref().is_some_and(has_line_break) {
+            return Err(Error::InvalidArgument(
+                "default profile name must not contain line breaks".into(),
+            ));
+        }
+        for (name, p) in &self.profiles {
+            if name.is_empty() || name.contains('=') || has_line_break(name) {
+                return Err(Error::InvalidArgument(format!(
+                    "invalid profile name {name:?}: must be non-empty without '=' or line breaks"
+                )));
+            }
+            let values = [
+                ("host", p.host.as_deref()),
+                ("port", p.port.as_deref()),
+                ("server", p.server.as_deref()),
+                ("database", p.database.as_deref()),
+                ("user", p.user.as_deref()),
+                ("password", p.password.as_deref()),
+                ("client_locale", p.client_locale.as_deref()),
+                ("db_locale", p.db_locale.as_deref()),
+                ("ssl_ca_file", p.ssl_ca_file.as_deref()),
+            ];
+            for (field, value) in values {
+                if value.is_some_and(has_line_break) {
+                    return Err(Error::InvalidArgument(format!(
+                        "profile '{name}': {field} must not contain line breaks"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 

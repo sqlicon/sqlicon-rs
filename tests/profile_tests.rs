@@ -113,3 +113,127 @@ fn profile_debug_redacts_password() {
     assert!(!debug.contains("s3cret-pw"), "password leaked: {debug}");
     assert!(debug.contains("<redacted>"));
 }
+
+fn scratch_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sqlicon_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir); // Leftover from an earlier aborted run, if any.
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Ciphertext encrypted on another machine: well-formed, but not decryptable here.
+fn foreign_ciphertext() -> String {
+    let mine = encrypt_profile_secret("other-machine-secret").unwrap();
+    // Flip one character of the base64 payload so the AES-GCM tag no longer verifies.
+    let mut chars: Vec<char> = mine.chars().collect();
+    let last = chars.len() - 2;
+    chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+    chars.into_iter().collect()
+}
+
+#[test]
+fn save_keeps_a_password_that_could_not_be_decrypted() {
+    let dir = scratch_dir("undecryptable");
+    let path = dir.join("profiles.conf");
+    let enc = foreign_ciphertext();
+    fs::write(
+        &path,
+        format!(
+            "version=2\nkdf_method=uuid_uid_v1\ndefault=\n\
+             profile.prod.server=ol_prod\nprofile.prod.password_enc={enc}\n"
+        ),
+    )
+    .unwrap();
+
+    let mut store = ProfileStore::load_from_path(&path).unwrap();
+    let prod = store.get("prod").unwrap();
+    assert!(prod.password.is_none());
+    assert!(prod.password_decrypt_error.is_some());
+
+    // An unrelated edit followed by a save must not drop the stored password.
+    store.profiles.get_mut("prod").unwrap().database = Some("stores".into());
+    store.save_to_path(&path).unwrap();
+
+    let content = fs::read_to_string(&path).unwrap();
+    assert!(
+        content.contains(&format!("profile.prod.password_enc={enc}\n")),
+        "password_enc lost: {content}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_password_replaces_an_undecryptable_one() {
+    let dir = scratch_dir("replace_undecryptable");
+    let path = dir.join("profiles.conf");
+    let enc = foreign_ciphertext();
+    fs::write(
+        &path,
+        format!("version=2\nprofile.prod.server=ol_prod\nprofile.prod.password_enc={enc}\n"),
+    )
+    .unwrap();
+
+    let mut store = ProfileStore::load_from_path(&path).unwrap();
+    store.profiles.get_mut("prod").unwrap().password = Some("fresh".into());
+    store.save_to_path(&path).unwrap();
+
+    let reloaded = ProfileStore::load_from_path(&path).unwrap();
+    let password = reloaded.get("prod").unwrap().password.as_deref();
+    assert_eq!(password, Some("fresh"));
+    assert!(!fs::read_to_string(&path).unwrap().contains(&enc));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_rejects_names_and_values_that_would_corrupt_the_file() {
+    let dir = scratch_dir("invalid_names");
+    let path = dir.join("profiles.conf");
+    let original = "version=2\nprofile.ok.server=ol_ok\n";
+    fs::write(&path, original).unwrap();
+
+    for bad_name in ["", "a=b", "two\nlines"] {
+        let mut store = ProfileStore::default();
+        let mut p = Profile::new(bad_name);
+        p.server = Some("s".into());
+        store.profiles.insert(bad_name.into(), p);
+        let saved = store.save_to_path(&path);
+        assert!(saved.is_err(), "name {bad_name:?} accepted");
+    }
+
+    let mut store = ProfileStore::default();
+    let mut p = Profile::new("ok");
+    p.server = Some("s\nprofile.ok.host=evil".into());
+    store.profiles.insert("ok".into(), p);
+    let saved = store.save_to_path(&path);
+    assert!(saved.is_err(), "line break in value accepted");
+
+    // A rejected save leaves the existing file untouched.
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn saved_store_is_private_and_leaves_no_temporary_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch_dir("atomic_save");
+    let path = dir.join("profiles.conf");
+    fs::write(&path, "version=2\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut store = ProfileStore::default();
+    let mut p = Profile::new("prod");
+    p.password = Some("pw".into());
+    store.profiles.insert("prod".into(), p);
+    store.save_to_path(&path).unwrap();
+
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("profiles.conf")]);
+    let _ = fs::remove_dir_all(&dir);
+}

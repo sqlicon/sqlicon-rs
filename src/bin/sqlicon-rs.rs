@@ -1768,7 +1768,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
-    let mut store = ProfileStore::load().unwrap_or_default();
+    // An unreadable store must not be treated as empty: a later save would overwrite it.
+    let mut store = match ProfileStore::load() {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("error: cannot read profile store: {e}");
+            process::exit(EXIT_MISUSE);
+        }
+    };
 
     if args.profile_list {
         for name in store.profiles.keys() {
