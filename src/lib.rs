@@ -72,9 +72,13 @@ pub mod types;
 pub use connection::{
     BatchItemResult, BatchResult, CancelDisposition, CancelOperation, CancelOutcome,
     CancelRequester, CancelSnapshot, ConnectParams, Connection, ConnectionPool, ConnectionState,
-    IsolationLevel, PoolOptions, PooledConnection, ServerCapabilities, SslMode, Transaction,
+    CursorHoldability, IsolationLevel, PoolOptions, PooledConnection, SblobHandle, SblobOpenMode,
+    SblobOptions, SblobReadCursor, SblobSeekWhence, SblobType, SblobWriteStreamError,
+    ServerCapabilities, SslMode, Transaction,
 };
-pub use error::{lookup_error_message, Error, Result, Status};
+pub use error::{
+    lookup_error_message, Error, ErrorClass, Result, RetryRecommendation, ServerErrorInfo, Status,
+};
 pub use profile::{Profile, ProfileStore};
 pub use protocol::{Opcode, SlHeader};
 pub use result::{

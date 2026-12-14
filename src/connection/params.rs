@@ -1,5 +1,7 @@
 //! Connection parameters for Informix database connections.
 
+use std::time::Duration;
+
 /// TLS mode for [`ConnectParams::ssl`]. Replaces two same-typed, easily-transposed `bool`
 /// parameters (`enable`, `verify_peer`) with a single value whose meaning is readable at
 /// the call site.
@@ -34,6 +36,10 @@ pub struct ConnectParams {
     /// Optional path to a PEM CA bundle; falls back to the platform's native trust store
     /// (and to `SQLI_SSL_CA_FILE`) when unset, matching `SSL_CTX_set_default_verify_paths`.
     pub ssl_ca_file: Option<String>,
+    /// Optional timeout applied to the TCP/TLS/Unix connect and SQLI handshake sequence.
+    pub connect_timeout: Option<Duration>,
+    /// Optional timeout applied to individual I/O operations.
+    pub io_timeout: Option<Duration>,
 }
 
 impl Default for ConnectParams {
@@ -51,6 +57,8 @@ impl Default for ConnectParams {
             ssl_enable: false,
             ssl_verify_peer: false,
             ssl_ca_file: None,
+            connect_timeout: None,
+            io_timeout: None,
         }
     }
 }
@@ -83,6 +91,18 @@ impl ConnectParams {
     pub fn locales<C: Into<String>, D: Into<String>>(mut self, client: C, db: D) -> Self {
         self.client_locale = client.into();
         self.db_locale = db.into();
+        self
+    }
+
+    /// Sets the timeout for establishing the transport connection and completing the handshake.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the timeout for individual network I/O operations.
+    pub fn io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = Some(timeout);
         self
     }
 
@@ -284,6 +304,8 @@ impl ConnectParams {
             ssl_enable: scheme == "informix+onsocssl",
             ssl_verify_peer,
             ssl_ca_file,
+            connect_timeout: None,
+            io_timeout: None,
         })
     }
 }

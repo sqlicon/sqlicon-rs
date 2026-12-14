@@ -5,7 +5,9 @@
 //! caller-facing option/handle types and the byte-exact 596-byte `ifx_lo_spec` descriptor,
 //! mirroring `libsqli`'s `sqli_sblob.c`.
 
+use crate::connection::client::Connection;
 use crate::error::{Error, Result};
+use std::fmt;
 
 /// Maximum locator length accepted from an `SQ_FPROUTINE` output parameter
 /// (`SQLI_SBLOB_LOCATOR_MAX` in `sqli_sblob_internal.h`).
@@ -19,6 +21,114 @@ pub const IFX_LO_SPEC_SIZE: usize = 596;
 pub enum SblobType {
     Blob,
     Clob,
+}
+
+/// Seek origin for [`Connection::sblob_read_seek_whence`] and [`SblobReadCursor::read_seek`],
+/// matching Informix `LO_SEEK_SET`, `LO_SEEK_CUR`, and `LO_SEEK_END`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum SblobSeekWhence {
+    /// Seek relative to the beginning of the smart large object (`LO_SEEK_SET = 0`).
+    Set = 0,
+    /// Seek relative to the current cursor position (`LO_SEEK_CUR = 1`).
+    Cur = 1,
+    /// Seek relative to the end of the smart large object (`LO_SEEK_END = 2`).
+    End = 2,
+}
+
+/// Error returned by [`Connection::sblob_write_stream`] that preserves the confirmed
+/// `bytes_written` progress even when the reader or wire transfer fails mid-upload
+/// (mirrors `libsqli`'s `sqli_sblob_write_stream`).
+#[derive(Debug)]
+pub struct SblobWriteStreamError {
+    /// Number of bytes confirmed written by the server before the error occurred.
+    pub bytes_written: u64,
+    /// Underlying reader, I/O, protocol, or server error.
+    pub source: Error,
+}
+
+impl fmt::Display for SblobWriteStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "smart large object stream write failed after {} bytes: {}",
+            self.bytes_written, self.source
+        )
+    }
+}
+
+impl std::error::Error for SblobWriteStreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Independent read-only cursor over an existing Smart Large Object, mirroring `libsqli`'s
+/// `sqli_sblob_read_cursor_t`.
+pub struct SblobReadCursor<'a> {
+    conn: &'a mut Connection,
+    lofd: i32,
+    closed: bool,
+}
+
+impl<'a> SblobReadCursor<'a> {
+    pub(crate) fn new(conn: &'a mut Connection, lofd: i32) -> Self {
+        Self {
+            conn,
+            lofd,
+            closed: false,
+        }
+    }
+
+    /// Returns the underlying server smart-large-object file descriptor (`lofd`).
+    pub fn lofd(&self) -> i32 {
+        self.lofd
+    }
+
+    /// Reads up to `max_bytes` from the current position.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if the cursor was already closed, or any server/I/O error.
+    pub async fn read(&mut self, max_bytes: usize) -> Result<Vec<u8>> {
+        if self.closed {
+            return Err(Error::InvalidState(
+                "smart large object read cursor is already closed".into(),
+            ));
+        }
+        self.conn.sblob_read(self.lofd, max_bytes).await
+    }
+
+    /// Seeks to `offset` relative to `whence` and reads up to `max_bytes`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if the cursor was already closed, or any server/I/O error.
+    pub async fn read_seek(
+        &mut self,
+        offset: i64,
+        whence: SblobSeekWhence,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        if self.closed {
+            return Err(Error::InvalidState(
+                "smart large object read cursor is already closed".into(),
+            ));
+        }
+        self.conn
+            .sblob_read_seek_whence(self.lofd, offset, whence, max_bytes)
+            .await
+    }
+
+    /// Closes the underlying server descriptor (`ifx_lo_close`).
+    ///
+    /// # Errors
+    /// Returns any server or I/O error encountered while closing `lofd`.
+    pub async fn close(mut self) -> Result<()> {
+        if !self.closed {
+            self.closed = true;
+            self.conn.sblob_close(self.lofd).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Open modes for a smart large object descriptor. Mode `0` in [`SblobOptions`] means the

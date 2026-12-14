@@ -5,7 +5,8 @@ use crate::connection::capabilities::ServerCapabilities;
 use crate::connection::handshake::*;
 use crate::connection::params::ConnectParams;
 use crate::connection::sblob::{
-    build_ifx_lo_spec, SblobHandle, SblobOpenMode, SblobOptions, SblobType, IFX_LO_SPEC_SIZE, SBLOB_LOCATOR_MAX,
+    build_ifx_lo_spec, SblobHandle, SblobOpenMode, SblobOptions, SblobReadCursor, SblobSeekWhence,
+    SblobType, SblobWriteStreamError, IFX_LO_SPEC_SIZE, SBLOB_LOCATOR_MAX,
 };
 use crate::error::{Error, Result};
 use crate::protocol::constants::*;
@@ -172,6 +173,9 @@ pub struct Connection {
     in_transaction: bool,
     autocommit: bool,
     in_batch: bool,
+    cursor_holdability: CursorHoldability,
+    trim_trailing_spaces: bool,
+    strict_protocol: bool,
     /// Cached `SQ_GETROUTINE` handle for `function informix.ifx_lo_create(...)` plus the
     /// database name it was resolved for, as in libsqli's `sqli_conn_t` fastpath cache.
     lo_create_fphandle: i32,
@@ -181,6 +185,15 @@ pub struct Connection {
     /// attempt has touched it. Persists for the connection's whole lifetime so a discarded
     /// connection can never be re-pinned by a later cancel operation.
     lifecycle: Arc<AtomicU8>,
+}
+
+/// Cursor holdability across transaction commit (`sqli_cursor_holdability`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorHoldability {
+    /// Cursor is closed when the transaction commits (default).
+    CloseAtCommit,
+    /// Cursor remains open across transaction commits (`WITH HOLD` / `SQ_HOLD`).
+    HoldOverCommit,
 }
 
 /// Transaction isolation levels supported by Informix engines.
@@ -211,6 +224,22 @@ impl Connection {
     }
 
     pub async fn connect(params: ConnectParams) -> Result<Self> {
+        let timeout_opt = params.connect_timeout;
+        if let Some(timeout) = timeout_opt {
+            tokio::time::timeout(timeout, Self::connect_inner(params))
+                .await
+                .map_err(|_| {
+                    Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "connection handshake timed out",
+                    ))
+                })?
+        } else {
+            Self::connect_inner(params).await
+        }
+    }
+
+    async fn connect_inner(params: ConnectParams) -> Result<Self> {
         let is_unix_socket = params.service.starts_with('/');
 
         // libsqli (sqli_handshake.c) unconditionally clears the password for
@@ -415,6 +444,9 @@ impl Connection {
                 in_transaction: false,
                 autocommit: true,
                 in_batch: false,
+                cursor_holdability: CursorHoldability::CloseAtCommit,
+                trim_trailing_spaces: true,
+                strict_protocol: false,
                 lo_create_fphandle: 0,
                 lo_create_dbname: String::new(),
                 lifecycle: Arc::new(AtomicU8::new(0)),
@@ -440,6 +472,9 @@ impl Connection {
             in_transaction: false,
             autocommit: true,
             in_batch: false,
+            cursor_holdability: CursorHoldability::CloseAtCommit,
+            trim_trailing_spaces: true,
+            strict_protocol: false,
             lo_create_fphandle: 0,
             lo_create_dbname: String::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
@@ -449,6 +484,45 @@ impl Connection {
     /// Returns the negotiated server capabilities for this connection session.
     pub fn capabilities(&self) -> &ServerCapabilities {
         &self.capabilities
+    }
+
+    /// Returns the configured cursor holdability for newly opened cursors.
+    pub fn cursor_holdability(&self) -> CursorHoldability {
+        self.cursor_holdability
+    }
+
+    /// Configures cursor holdability across transaction commits (`SQ_HOLD`).
+    pub fn set_cursor_holdability(&mut self, holdability: CursorHoldability) {
+        self.cursor_holdability = holdability;
+    }
+
+    /// Returns whether trailing spaces on character columns are trimmed by default.
+    pub fn trim_trailing_spaces(&self) -> bool {
+        self.trim_trailing_spaces
+    }
+
+    /// Configures whether trailing spaces on character columns are trimmed.
+    pub fn set_trim_trailing_spaces(&mut self, enabled: bool) {
+        self.trim_trailing_spaces = enabled;
+    }
+
+    /// Returns whether strict protocol validation is enabled.
+    pub fn strict_protocol(&self) -> bool {
+        self.strict_protocol
+    }
+
+    /// Configures strict protocol validation (mirrors `sqli_set_strict_protocol`).
+    pub fn set_strict_protocol(&mut self, enabled: bool) {
+        self.strict_protocol = enabled;
+    }
+
+    /// Lazily starts a transaction (`SQ_BEGIN`) when `autocommit` is disabled and no
+    /// transaction is currently active (mirrors `libsqli`'s `sqli_autobegin`).
+    async fn autobegin_if_needed(&mut self) -> Result<()> {
+        if !self.autocommit && !self.in_transaction {
+            self.begin().await?;
+        }
+        Ok(())
     }
 
     /// Returns `true` if this connection has been permanently discarded after a cancellation
@@ -1446,6 +1520,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn execute(&mut self, sql: &str) -> Result<ExecuteResult> {
+        self.autobegin_if_needed().await?;
         let stmt = self.prepare(sql).await?;
         let stmt_id = stmt.id();
 
@@ -1552,6 +1627,7 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
     ) -> Result<ExecuteResult> {
         self.ensure_not_discarded()?;
+        self.autobegin_if_needed().await?;
         let stmt_id = stmt.id();
 
         // 1. If parameters are present, send SQ_ID + SQ_BIND + paramCount + params + SQ_EOT
@@ -1746,6 +1822,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        self.autobegin_if_needed().await?;
         let stmt = self.prepare(sql).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
@@ -1760,6 +1837,9 @@ impl Connection {
         open_pkt.put_slice(curname);
         if curname.len() % 2 != 0 {
             open_pkt.put_u8(0);
+        }
+        if self.cursor_holdability == CursorHoldability::HoldOverCommit {
+            open_pkt.put_u16(Opcode::Hold as u16);
         }
         open_pkt.put_u16(Opcode::Open as u16); // 6
         open_pkt.put_u16(Opcode::Eot as u16);
@@ -1831,6 +1911,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn query_stream(&mut self, sql: &str) -> Result<crate::result::RowStream<'_>> {
+        self.autobegin_if_needed().await?;
         let stmt = self.prepare(sql).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
@@ -1872,6 +1953,7 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
     ) -> Result<crate::result::RowStream<'a>> {
         self.ensure_not_discarded()?;
+        self.autobegin_if_needed().await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
@@ -2072,6 +2154,90 @@ impl Connection {
 
         self.open_cursor(stmt_id, true).await?;
         Ok(crate::result::ScrollCursor::new(self, stmt_id, columns))
+    }
+
+    /// Prepares `sql`, retrying transient retryable errors up to `max_retries` times with
+    /// capped exponential backoff (mirrors `sqli_prepare_with_retry`).
+    ///
+    /// # Errors
+    /// Returns the last error encountered once retries are exhausted or a non-retryable error occurs.
+    pub async fn prepare_with_retry(
+        &mut self,
+        sql: &str,
+        max_retries: u32,
+    ) -> Result<PreparedStatement> {
+        let mut attempt: u32 = 0;
+        loop {
+            match self.prepare(sql).await {
+                Ok(stmt) => return Ok(stmt),
+                Err(err) => {
+                    if attempt >= max_retries || !self.is_alive() {
+                        return Err(err);
+                    }
+                    let rec = err.retry_recommendation(attempt);
+                    if !rec.should_retry {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(rec.delay).await;
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Executes `sql` as a query, retrying transient retryable errors up to `max_retries`
+    /// times with capped exponential backoff (mirrors `sqli_query_with_retry`).
+    ///
+    /// # Errors
+    /// Returns the last error encountered once retries are exhausted or a non-retryable error occurs.
+    pub async fn query_with_retry(&mut self, sql: &str, max_retries: u32) -> Result<QueryResult> {
+        let mut attempt: u32 = 0;
+        loop {
+            match self.query(sql).await {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    if attempt >= max_retries || !self.is_alive() {
+                        return Err(err);
+                    }
+                    let rec = err.retry_recommendation(attempt);
+                    if !rec.should_retry {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(rec.delay).await;
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    /// Executes a prepared statement with `params`, retrying transient retryable errors up to
+    /// `max_retries` times with capped exponential backoff (mirrors `sqli_execute_with_retry`).
+    ///
+    /// # Errors
+    /// Returns the last error encountered once retries are exhausted or a non-retryable error occurs.
+    pub async fn execute_stmt_with_retry(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[crate::statement::ParameterValue],
+        max_retries: u32,
+    ) -> Result<ExecuteResult> {
+        let mut attempt: u32 = 0;
+        loop {
+            match self.execute_stmt(stmt, params).await {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    if attempt >= max_retries || !self.is_alive() {
+                        return Err(err);
+                    }
+                    let rec = err.retry_recommendation(attempt);
+                    if !rec.should_retry {
+                        return Err(err);
+                    }
+                    tokio::time::sleep(rec.delay).await;
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// Closes an open cursor (`SQ_CLOSE`) without releasing the prepared statement handle.
@@ -2973,11 +3139,28 @@ impl Connection {
         Ok(result_data)
     }
 
-    /// Reads with relative seek displacement from an open Smart Large Object using SQ_LODATA (subCom = 1).
+    /// Reads with relative seek displacement (`LO_SEEK_CUR`) from an open Smart Large Object
+    /// using `SQ_LODATA` (`subCom = 1`).
     pub async fn sblob_read_seek(
         &mut self,
         lofd: i32,
         offset: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        self.sblob_read_seek_whence(lofd, offset, SblobSeekWhence::Cur, max_bytes)
+            .await
+    }
+
+    /// Reads with seek displacement relative to `whence` (`Set`, `Cur`, or `End`) from an open
+    /// Smart Large Object using `SQ_LODATA` (`subCom = 1`).
+    ///
+    /// # Errors
+    /// Returns any I/O, protocol, or server error from the `SQ_LODATA` round-trip.
+    pub async fn sblob_read_seek_whence(
+        &mut self,
+        lofd: i32,
+        offset: i64,
+        whence: SblobSeekWhence,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
         if max_bytes == 0 {
@@ -3005,7 +3188,7 @@ impl Connection {
         req.put_u16(sign);
         req.put_u32(low32);
         req.put_u32(high32);
-        req.put_u16(1); // whence = 1 (LO_SEEK_CUR)
+        req.put_u16(whence as u16);
         req.put_u16(Opcode::Eot as u16);
 
         self.stream.write_all(&req).await?;
@@ -3161,6 +3344,83 @@ impl Connection {
         Ok(data.len())
     }
 
+    /// Streams chunks produced by `reader` into an open Smart Large Object (`lofd`), preserving
+    /// confirmed `bytes_written` progress if the reader or wire transfer fails mid-upload
+    /// (mirrors `libsqli`'s `sqli_sblob_write_stream`).
+    ///
+    /// `reader` fills the provided buffer slice and returns the number of bytes produced (`0`
+    /// signals EOF).
+    ///
+    /// # Errors
+    /// Returns [`SblobWriteStreamError`] containing both the confirmed `bytes_written` count
+    /// and the underlying error.
+    pub async fn sblob_write_stream<F>(
+        &mut self,
+        lofd: i32,
+        mut reader: F,
+    ) -> std::result::Result<u64, SblobWriteStreamError>
+    where
+        F: FnMut(&mut [u8]) -> Result<usize>,
+    {
+        const STREAM_CHUNK_BYTES: usize = 32_000;
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut bytes_written: u64 = 0;
+
+        loop {
+            let n = match reader(&mut buf) {
+                Ok(0) => return Ok(bytes_written),
+                Ok(n) => n,
+                Err(source) => {
+                    return Err(SblobWriteStreamError {
+                        bytes_written,
+                        source,
+                    });
+                }
+            };
+            let Some(chunk) = buf.get(..n) else {
+                return Err(SblobWriteStreamError {
+                    bytes_written,
+                    source: Error::InvalidArgument(format!(
+                        "sblob reader returned {n} bytes, exceeding buffer capacity {STREAM_CHUNK_BYTES}"
+                    )),
+                });
+            };
+            match self.sblob_write(lofd, chunk).await {
+                Ok(written) => {
+                    let written_u64 = u64::try_from(written).unwrap_or(u64::MAX);
+                    bytes_written = bytes_written.saturating_add(written_u64);
+                    if written != n {
+                        return Err(SblobWriteStreamError {
+                            bytes_written,
+                            source: Error::Protocol(format!(
+                                "short smartblob write: expected {n} bytes, wrote {written}"
+                            )),
+                        });
+                    }
+                }
+                Err(source) => {
+                    return Err(SblobWriteStreamError {
+                        bytes_written,
+                        source,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Opens an independent read-only [`SblobReadCursor`] for `locator_hex`
+    /// (mirrors `libsqli`'s `sqli_sblob_reader_open`).
+    ///
+    /// # Errors
+    /// Returns any error from opening the smart large object descriptor.
+    pub async fn sblob_reader_open<'a>(
+        &'a mut self,
+        locator_hex: &str,
+    ) -> Result<SblobReadCursor<'a>> {
+        let lofd = self.sblob_open(locator_hex, SblobOpenMode::ReadOnly).await?;
+        Ok(SblobReadCursor::new(self, lofd))
+    }
+
     /// Convenience method to read Smart-LOB content directly given a hex locator: opens,
     /// reads, and closes the descriptor in one call. Named to match the rest of the
     /// `sblob_*` family (`sblob_open`/`sblob_close`/`sblob_read`/`sblob_write`/
@@ -3312,6 +3572,9 @@ mod protocol_hardening_tests {
             in_transaction: false,
             autocommit: true,
             in_batch: false,
+            cursor_holdability: CursorHoldability::CloseAtCommit,
+            trim_trailing_spaces: true,
+            strict_protocol: false,
             lo_create_fphandle: -1,
             lo_create_dbname: String::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
@@ -3567,5 +3830,50 @@ mod protocol_hardening_tests {
         assert_eq!(summary.rows_inserted, 2);
         assert!(summary.rows_known);
         assert_eq!(cursor.buffered_rows(), 0);
+    }
+
+    #[tokio::test]
+    async fn sblob_write_stream_preserves_confirmed_bytes_on_reader_failure() {
+        use tokio::io::AsyncReadExt;
+
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let server_task = tokio::spawn(async move {
+            // Expect one SQ_LODATA write of 4 bytes: header(12) + chunk_hdr(2) + "abcd"(4) + SQ_EOT(2) = 20 bytes
+            let mut req = [0u8; 20];
+            server_io.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[14..18], b"abcd");
+
+            // Reply: SQ_LODATA(97), optype=2, resp_size=4, SQ_EOT(12)
+            let mut reply = BytesMut::new();
+            reply.put_u16(Opcode::Lodata as u16);
+            reply.put_u16(2);
+            reply.put_u32(4);
+            reply.put_u16(Opcode::Eot as u16);
+            server_io.write_all(&reply).await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        let mut call_idx = 0usize;
+        let err = conn
+            .sblob_write_stream(1, |buf| {
+                call_idx += 1;
+                if call_idx == 1 {
+                    buf[..4].copy_from_slice(b"abcd");
+                    Ok(4)
+                } else {
+                    Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "source stream failed",
+                    )))
+                }
+            })
+            .await
+            .unwrap_err();
+        server_task.await.unwrap();
+
+        assert_eq!(err.bytes_written, 4);
+        assert!(matches!(err.source, Error::Io(_)));
     }
 }
