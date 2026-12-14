@@ -80,6 +80,9 @@ fn merge_protocol_capabilities(
     }
 }
 
+/// How long to wait for the `SQ_EOT` that closes an error turn (libsqli `sqli_receive_error`).
+const SQ_ERR_EOT_WAIT_MS: u64 = 50;
+
 /// Minimum fetch buffer size sent in `SQ_NFETCH`/`SQ_SFETCH` requests, matching `libsqli`.
 const MIN_FETCH_BUF_SIZE: u32 = 1024;
 /// Maximum fetch buffer size when the server did not negotiate `remove_64k_limit`.
@@ -760,6 +763,13 @@ impl Connection {
     /// own SQ_ERR case and [`fetchblob_materialize`](Self::fetchblob_materialize)'s response
     /// loop, which can also receive a server error mid-materialization.
     async fn read_sq_err(&mut self) -> Result<Error> {
+        Ok(self.read_sq_err_and_eot().await?.0)
+    }
+
+    /// Reads an `SQ_ERR` payload and, like libsqli's `sqli_receive_error`, consumes the
+    /// `SQ_EOT` that normally closes an error turn if it arrives within
+    /// [`SQ_ERR_EOT_WAIT_MS`]. Returns the error and whether that `SQ_EOT` was consumed.
+    async fn read_sq_err_and_eot(&mut self) -> Result<(Error, bool)> {
         let sqlcode = self.stream.read_u16().await? as i16;
         let isamcode = self.stream.read_u16().await? as i16;
         let remove64k = self.capabilities.remove_64k_limit;
@@ -780,16 +790,18 @@ impl Connection {
             ("".to_string(), msg)
         };
 
-        if let Some(12) = self.stream.peek_u16(10).await? {
+        let saw_eot = self.stream.peek_u16(SQ_ERR_EOT_WAIT_MS).await? == Some(Opcode::Eot as u16);
+        if saw_eot {
             let _ = self.stream.read_u16().await?;
         }
 
-        Ok(Error::Server {
+        let err = Error::Server {
             sqlcode: sqlcode as i32,
             isamcode: isamcode as i32,
             sqlstate,
             message,
-        })
+        };
+        Ok((err, saw_eot))
     }
 
     /// Materializes a legacy `BYTE`/`TEXT` column's actual bytes via a dedicated
@@ -1110,6 +1122,9 @@ impl Connection {
     pub async fn dispatch_turn(&mut self, mut turn: TurnResult) -> Result<TurnResult> {
         let mut eof = false;
         let start_rows = turn.rows.len();
+        // A server error whose closing SQ_EOT has not been read yet; reported once the turn
+        // reached its SQ_EOT so the stream stays in step (libsqli require_eot handling).
+        let mut pending_error: Option<Error> = None;
 
         while !eof {
             let opcode = self.stream.read_u16().await?;
@@ -1164,7 +1179,11 @@ impl Connection {
                 }
                 13 => {
                     // SQ_ERR
-                    return Err(self.read_sq_err().await?);
+                    let (err, saw_eot) = self.read_sq_err_and_eot().await?;
+                    if saw_eot || !turn.require_eot {
+                        return Err(err);
+                    }
+                    pending_error = Some(err);
                 }
                 14 => {
                     // SQ_TUPLE
@@ -1248,13 +1267,19 @@ impl Connection {
                     let inserted = self.stream.read_u32().await?;
                     turn.rows_affected = i64::from(inserted);
                     turn.saw_insert_error = true;
-                    let err = self.read_sq_err().await?;
+                    let (err, saw_eot) = self.read_sq_err_and_eot().await?;
                     if turn.capture_put_error {
                         turn.put_error = Some(err);
-                        turn.saw_eot = true;
-                        eof = true;
-                    } else {
+                        // Only claim the turn's SQ_EOT if it was actually read; otherwise
+                        // keep reading until it arrives.
+                        turn.saw_eot = saw_eot;
+                        if saw_eot || !turn.require_eot {
+                            eof = true;
+                        }
+                    } else if saw_eot || !turn.require_eot {
                         return Err(err);
+                    } else {
+                        pending_error = Some(err);
                     }
                 }
                 25 => {
@@ -1338,6 +1363,9 @@ impl Connection {
             }
         }
 
+        if let Some(err) = pending_error {
+            return Err(err);
+        }
         Ok(turn)
     }
 
@@ -4151,6 +4179,82 @@ pub(crate) mod protocol_hardening_tests {
         });
         let _ = conn.query_stmt(&stmt, &params).await;
         server.await.unwrap();
+    }
+
+    /// Appends an `SQ_ERR` (-201, ISAM 0, message "ab") as sent with `remove_64k_limit`.
+    fn put_sq_err(wire: &mut BytesMut) {
+        wire.put_u16(Opcode::Err as u16);
+        wire.put_i16(-201);
+        wire.put_i16(0);
+        wire.put_u32(0); // statement offset (4 bytes with remove_64k_limit)
+        wire.put_u16(2);
+        wire.put_slice(b"ab");
+    }
+
+    #[tokio::test]
+    async fn error_turn_reads_on_to_a_late_eot() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let server = tokio::spawn(async move {
+            let mut wire = BytesMut::new();
+            put_sq_err(&mut wire);
+            server_io.write_all(&wire).await.unwrap();
+            // The closing EOT arrives after the error EOT wait.
+            tokio::time::sleep(std::time::Duration::from_millis(SQ_ERR_EOT_WAIT_MS + 40)).await;
+            let mut tail = BytesMut::new();
+            tail.put_u16(Opcode::Eot as u16);
+            tail.put_u16(0x7777); // marker: first bytes of the next exchange
+            server_io.write_all(&tail).await.unwrap();
+            server_io
+        });
+        let res = conn
+            .dispatch_turn(TurnResult {
+                require_eot: true,
+                ..TurnResult::default()
+            })
+            .await;
+        let _server_io = server.await.unwrap();
+        assert!(
+            matches!(res, Err(Error::Server { sqlcode: -201, .. })),
+            "got {res:?}"
+        );
+        // The error turn's EOT was consumed; the next read sees the next exchange.
+        assert_eq!(conn.stream.read_u16().await.unwrap(), 0x7777);
+    }
+
+    #[tokio::test]
+    async fn put_error_does_not_claim_an_unread_eot() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let server = tokio::spawn(async move {
+            let mut wire = BytesMut::new();
+            wire.put_u16(18); // SQ_PUTERROR
+            wire.put_u32(3); // rows inserted before the failure
+            let mut err = BytesMut::new();
+            put_sq_err(&mut err);
+            wire.put_slice(&err[2..]); // SQ_PUTERROR carries the SQ_ERR payload without opcode
+            server_io.write_all(&wire).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(SQ_ERR_EOT_WAIT_MS + 40)).await;
+            let mut tail = BytesMut::new();
+            tail.put_u16(Opcode::Eot as u16);
+            tail.put_u16(0x7777);
+            server_io.write_all(&tail).await.unwrap();
+            server_io
+        });
+        let turn = conn
+            .dispatch_turn(TurnResult {
+                require_eot: true,
+                capture_put_error: true,
+                ..TurnResult::default()
+            })
+            .await
+            .unwrap();
+        let _server_io = server.await.unwrap();
+        assert!(turn.put_error.is_some());
+        assert!(turn.saw_eot);
+        assert_eq!(conn.stream.read_u16().await.unwrap(), 0x7777);
     }
 
     #[test]
