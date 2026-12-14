@@ -166,3 +166,70 @@ async fn test_live_lock_conflict_is_retryable() {
     assert_eq!(err.classify(), ErrorClass::Network, "{err:?}");
     assert!(err.is_retryable(), "{err:?}");
 }
+
+/// With autocommit off, only data access opens a transaction (libsqli `sqli_autobegin`), and
+/// BEGIN/COMMIT/ROLLBACK WORK sent as SQL text keep `in_transaction` accurate.
+#[tokio::test]
+async fn test_live_autobegin_gating_and_sql_text_tracking() {
+    let host = std::env::var("INFORMIX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let params = ConnectParams::new(&host, "9089", "ol_iep")
+        .database("sqli_log_test")
+        .credentials("admin", "admin")
+        .locales("de_DE.1252", "de_DE.1252");
+    let mut conn = match Connection::connect(params).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Skipping live autobegin test: cannot connect to engine ({e})");
+            return;
+        }
+    };
+    let tbl = format!("test_autobegin_{}", std::process::id());
+    let _ = conn.execute(&format!("DROP TABLE {tbl}")).await;
+
+    conn.set_autocommit(false).unwrap();
+    conn.execute("SET LOCK MODE TO WAIT 5")
+        .await
+        .expect("set lock mode");
+    assert!(!conn.in_transaction(), "SET must not open a transaction");
+    conn.execute(&format!("CREATE TABLE {tbl} (id INT)"))
+        .await
+        .expect("create table");
+    assert!(!conn.in_transaction(), "DDL must not open a transaction");
+
+    conn.execute(&format!("INSERT INTO {tbl} VALUES (1)"))
+        .await
+        .expect("insert");
+    assert!(conn.in_transaction(), "INSERT must open a transaction");
+    conn.execute("COMMIT WORK")
+        .await
+        .expect("commit as SQL text");
+    assert!(
+        !conn.in_transaction(),
+        "COMMIT WORK must end the transaction"
+    );
+
+    conn.set_autocommit(true).unwrap();
+    conn.execute("BEGIN WORK").await.expect("begin as SQL text");
+    assert!(conn.in_transaction(), "BEGIN WORK must start a transaction");
+    conn.execute(&format!("DELETE FROM {tbl}"))
+        .await
+        .expect("delete");
+    conn.execute("ROLLBACK WORK")
+        .await
+        .expect("rollback as SQL text");
+    assert!(
+        !conn.in_transaction(),
+        "ROLLBACK WORK must end the transaction"
+    );
+
+    let rows = conn
+        .query(&format!("SELECT COUNT(*) FROM {tbl}"))
+        .await
+        .expect("count");
+    assert_eq!(rows.rows.len(), 1);
+    let count = rows.rows[0].get_display_value(0).unwrap();
+    assert_eq!(count, "1", "rollback kept the row");
+    conn.execute(&format!("DROP TABLE {tbl}"))
+        .await
+        .expect("drop");
+}

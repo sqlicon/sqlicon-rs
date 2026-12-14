@@ -55,6 +55,18 @@ pub enum ConnectionState {
     Error,
 }
 
+/// Informix DESCRIBE statement types (`sqlstype.h`) of SQL-text transaction statements.
+const STMT_BEGIN_WORK: u16 = 34;
+const STMT_COMMIT_WORK: u16 = 35;
+const STMT_ROLLBACK_WORK: u16 = 36;
+
+/// Data-access statement types that open an implicit transaction when autocommit is off,
+/// exactly the set libsqli's `sqli_autobegin` uses (2..=8, 32, 33, 56; 2 is SELECT,
+/// 4..=6 are UPDATE/DELETE/INSERT).
+fn starts_implicit_transaction(statement_type: u16) -> bool {
+    matches!(statement_type, 2..=8 | 32 | 33 | 56)
+}
+
 /// Minimum fetch buffer size sent in `SQ_NFETCH`/`SQ_SFETCH` requests, matching `libsqli`.
 const MIN_FETCH_BUF_SIZE: u32 = 1024;
 /// Maximum fetch buffer size when the server did not negotiate `remove_64k_limit`.
@@ -586,13 +598,45 @@ impl Connection {
         self.strict_protocol = enabled;
     }
 
-    /// Lazily starts a transaction (`SQ_BEGIN`) when `autocommit` is disabled and no
-    /// transaction is currently active (mirrors `libsqli`'s `sqli_autobegin`).
-    async fn autobegin_if_needed(&mut self) -> Result<()> {
-        if !self.autocommit && !self.in_transaction {
-            self.begin().await?;
+    /// Lazily starts a transaction (`SQ_BEGIN`) before a data-access statement when
+    /// `autocommit` is disabled and no transaction is active, mirroring `libsqli`'s
+    /// `sqli_autobegin`. `statement_type` is the Informix DESCRIBE statement type from the
+    /// PREPARE reply: session settings (`SET ...`), DDL and transaction statements never
+    /// open a transaction.
+    async fn autobegin_if_needed(&mut self, statement_type: u16) -> Result<()> {
+        if self.autocommit || self.in_transaction || !starts_implicit_transaction(statement_type) {
+            return Ok(());
         }
-        Ok(())
+        self.begin().await
+    }
+
+    /// Follows a successfully executed `BEGIN WORK` / `COMMIT WORK` / `ROLLBACK WORK` sent as
+    /// SQL text, so [`in_transaction`](Self::in_transaction) stays accurate (libsqli
+    /// `sqli_track_transaction_statement`).
+    fn track_transaction_statement(&mut self, statement_type: u16) {
+        match statement_type {
+            STMT_BEGIN_WORK => {
+                self.in_transaction = true;
+                self.state = ConnectionState::InTransaction;
+            }
+            STMT_COMMIT_WORK | STMT_ROLLBACK_WORK => {
+                self.in_transaction = false;
+                self.state = ConnectionState::Ready;
+            }
+            _ => {}
+        }
+    }
+
+    /// Prepares `sql` and opens a transaction first if the statement type needs one,
+    /// releasing the statement again if that fails.
+    async fn prepare_with_autobegin(&mut self, sql: &str) -> Result<PreparedStatement> {
+        let stmt = self.prepare(sql).await?;
+        if let Err(err) = self.autobegin_if_needed(stmt.statement_type()).await {
+            // Best-effort release; the autobegin failure is the error worth reporting.
+            let _ = self.close_statement(stmt.id()).await;
+            return Err(err);
+        }
+        Ok(stmt)
     }
 
     /// Returns `true` if this connection has been permanently discarded after a cancellation
@@ -1458,6 +1502,11 @@ impl Connection {
                 return Err(err);
             }
         };
+        if let Err(err) = self.autobegin_if_needed(stmt.statement_type()).await {
+            // Best-effort release; the autobegin failure is the error worth reporting.
+            let _ = self.close_statement(stmt.id()).await;
+            return Err(err);
+        }
 
         let stmt_id = stmt.id();
         let curname = b"_ifxc000000000000";
@@ -1599,8 +1648,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn execute(&mut self, sql: &str) -> Result<ExecuteResult> {
-        self.autobegin_if_needed().await?;
-        let stmt = self.prepare(sql).await?;
+        let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
 
         // Send SQ_ID + SQ_EXECUTE + SQ_EOT
@@ -1616,6 +1664,7 @@ impl Connection {
         let turn_res = self.dispatch_turn(TurnResult::default()).await;
         match turn_res {
             Ok(mut turn) => {
+                self.track_transaction_statement(stmt.statement_type());
                 self.close_statement(stmt_id).await?;
                 Ok(ExecuteResult {
                     rows_affected: turn.rows_affected,
@@ -1706,7 +1755,7 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
     ) -> Result<ExecuteResult> {
         self.ensure_not_discarded()?;
-        self.autobegin_if_needed().await?;
+        self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
 
         // 1. If parameters are present, send SQ_ID + SQ_BIND + paramCount + params + SQ_EOT
@@ -1738,6 +1787,7 @@ impl Connection {
         self.stream.flush().await?;
 
         let mut turn = self.dispatch_turn(TurnResult::default()).await?;
+        self.track_transaction_statement(stmt.statement_type());
         Ok(ExecuteResult {
             rows_affected: turn.rows_affected,
             generated_serial: turn.generated_serial,
@@ -1802,6 +1852,7 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
     ) -> Result<QueryResult> {
         self.ensure_not_discarded()?;
+        self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
@@ -1902,8 +1953,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        self.autobegin_if_needed().await?;
-        let stmt = self.prepare(sql).await?;
+        let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
@@ -1992,8 +2042,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn query_stream(&mut self, sql: &str) -> Result<crate::result::RowStream<'_>> {
-        self.autobegin_if_needed().await?;
-        let stmt = self.prepare(sql).await?;
+        let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
@@ -2034,7 +2083,7 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
     ) -> Result<crate::result::RowStream<'a>> {
         self.ensure_not_discarded()?;
-        self.autobegin_if_needed().await?;
+        self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
@@ -2191,9 +2240,16 @@ impl Connection {
     pub async fn query_scrollable(&mut self, sql: &str) -> Result<crate::result::ScrollCursor<'_>> {
         let stmt = self.prepare(sql).await?;
         if !stmt.is_query() {
+            // Best-effort release; the misuse is the error worth reporting.
+            let _ = self.close_statement(stmt.id()).await;
             return Err(Error::InvalidState(
                 "query_scrollable requires a statement that produces result rows".into(),
             ));
+        }
+        if let Err(err) = self.autobegin_if_needed(stmt.statement_type()).await {
+            // Best-effort release; the autobegin failure is the error worth reporting.
+            let _ = self.close_statement(stmt.id()).await;
+            return Err(err);
         }
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
@@ -2214,6 +2270,7 @@ impl Connection {
                 "query_stmt_scrollable requires a statement that produces result rows".into(),
             ));
         }
+        self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
@@ -3768,6 +3825,89 @@ mod protocol_hardening_tests {
         wire.put_i32(0); // row id
         wire.put_u32(0); // errd1
         wire.put_u16(Opcode::Eot as u16);
+    }
+
+    /// Runs `execute_stmt` for a statement of `statement_type` against a scripted server and
+    /// returns the raw client requests in order. The server answers `SQ_BEGIN` with `SQ_EOT`
+    /// and `SQ_EXECUTE` with `SQ_DONE` + `SQ_EOT`.
+    async fn run_execute_stmt(
+        conn: &mut Connection,
+        server_io: UnixStream,
+        statement_type: u16,
+    ) -> Vec<[u8; 4]> {
+        use tokio::io::AsyncReadExt;
+        let mut server_io = server_io;
+        let stmt = PreparedStatement::new(7, statement_type, 0, Vec::new());
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            loop {
+                let mut head = [0u8; 4];
+                server_io.read_exact(&mut head).await.unwrap();
+                seen.push(head);
+                if head == [0, Opcode::Eot as u8, 0, Opcode::Begin as u8] {
+                    let eot = (Opcode::Eot as u16).to_be_bytes();
+                    server_io.write_all(&eot).await.unwrap();
+                    continue;
+                }
+                // SQ_ID <id> SQ_EXECUTE SQ_EOT
+                let mut tail = [0u8; 4];
+                server_io.read_exact(&mut tail).await.unwrap();
+                seen.push(tail);
+                let mut reply = BytesMut::new();
+                put_done_and_eot(&mut reply, 1);
+                server_io.write_all(&reply).await.unwrap();
+                return seen;
+            }
+        });
+        conn.execute_stmt(&stmt, &[]).await.unwrap();
+        server.await.unwrap()
+    }
+
+    const BEGIN_REQUEST: [u8; 4] = [0, Opcode::Eot as u8, 0, Opcode::Begin as u8];
+
+    #[tokio::test]
+    async fn manual_mode_opens_transaction_before_data_access() {
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.set_autocommit(false).unwrap();
+
+        let seen = run_execute_stmt(&mut conn, server_io, STMT_INSERT).await;
+        assert_eq!(seen.first(), Some(&BEGIN_REQUEST), "{seen:?}");
+        assert!(conn.in_transaction());
+    }
+
+    #[tokio::test]
+    async fn manual_mode_does_not_open_transaction_for_ddl_or_set() {
+        for statement_type in [1u16, 9, 31, 34, 50] {
+            let (client_io, server_io) = UnixStream::pair().unwrap();
+            let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+            conn.set_autocommit(false).unwrap();
+
+            let seen = run_execute_stmt(&mut conn, server_io, statement_type).await;
+            assert!(
+                !seen.contains(&BEGIN_REQUEST),
+                "type {statement_type}: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_text_transaction_statements_update_transaction_state() {
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        run_execute_stmt(&mut conn, server_io, STMT_BEGIN_WORK).await;
+        assert!(conn.in_transaction(), "BEGIN WORK");
+
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        conn.stream = SqliStream::from_unix_stream(client_io);
+        run_execute_stmt(&mut conn, server_io, STMT_COMMIT_WORK).await;
+        assert!(!conn.in_transaction(), "COMMIT WORK");
+
+        conn.in_transaction = true;
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        conn.stream = SqliStream::from_unix_stream(client_io);
+        run_execute_stmt(&mut conn, server_io, STMT_ROLLBACK_WORK).await;
+        assert!(!conn.in_transaction(), "ROLLBACK WORK");
     }
 
     #[test]
