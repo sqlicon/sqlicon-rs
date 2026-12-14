@@ -1512,8 +1512,7 @@ SELECT
 FROM
   sysconstraints sc,
   systables t,
-  OUTER sysreferences sr,
-  OUTER systables rt
+  OUTER (sysreferences sr, OUTER systables rt)
 WHERE
   t.tabid = sc.tabid
   AND sr.constrid = sc.constrid
