@@ -38,7 +38,12 @@ pub struct ConnectParams {
     pub ssl_ca_file: Option<String>,
     /// Optional timeout applied to the TCP/TLS/Unix connect and SQLI handshake sequence.
     pub connect_timeout: Option<Duration>,
-    /// Optional timeout applied to individual I/O operations.
+    /// Budget for each individual network operation: address resolution, each connect
+    /// attempt, TLS handshake, and every read, write and flush afterwards. `None` uses
+    /// `SQLI_IO_TIMEOUT_SEC` (whole seconds, 1..=2147483647) or else 60 s, as in libsqli.
+    /// A timed-out connection is unusable afterwards ([`Connection::is_alive`] is `false`).
+    ///
+    /// [`Connection::is_alive`]: crate::Connection::is_alive
     pub io_timeout: Option<Duration>,
 }
 
@@ -100,7 +105,8 @@ impl ConnectParams {
         self
     }
 
-    /// Sets the timeout for individual network I/O operations.
+    /// Sets the budget for each individual network I/O operation (see the `io_timeout`
+    /// field). Must be greater than zero.
     pub fn io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = Some(timeout);
         self

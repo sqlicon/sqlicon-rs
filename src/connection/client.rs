@@ -21,6 +21,7 @@ use crate::statement::insert_cursor::{
 use crate::statement::sql_lexer::is_read_only_sql;
 use crate::statement::{CallResult, CallStatement, PreparedStatement};
 use crate::transport::SqliStream;
+use crate::transport::stream::resolve_io_timeout;
 use crate::types::column_type::ColumnType;
 use bytes::{BufMut, BytesMut};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -306,12 +307,14 @@ impl Connection {
         if is_unix_socket {
             params.password.clear();
         }
+        let io_timeout = resolve_io_timeout(params.io_timeout)?;
 
         let (mut stream, mut caps) = if is_unix_socket {
             #[cfg(unix)]
             {
                 debug!("Connecting to Unix socket: {}", params.service);
-                let mut stream = SqliStream::connect_unix(&params.service).await?;
+                let mut stream =
+                    SqliStream::connect_unix_with_timeout(&params.service, io_timeout).await?;
                 debug!("Connected Unix socket, initiating onipcstr handshake");
 
                 // Step 2a: Read 12-byte server greeting
@@ -357,7 +360,7 @@ impl Connection {
                 SqliStream::connect_tls(&params.hostname, port, &params).await?
             } else {
                 debug!("Connecting to {}:{}", params.hostname, port);
-                SqliStream::connect(&params.hostname, port).await?
+                SqliStream::connect_with_timeout(&params.hostname, port, io_timeout).await?
             };
             // The SL/CONREQ handshake and everything after it is identical whether or not TLS
             // wraps the socket: libsqli sends the same "tlitcp" transport tag for both
@@ -630,10 +633,11 @@ impl Connection {
         Ok(())
     }
 
-    /// Returns `true` if the connection is in [`ConnectionState::Ready`] and has not been
-    /// permanently discarded after a cancellation or protocol error.
+    /// Returns `true` if the connection is in [`ConnectionState::Ready`], has not been
+    /// permanently discarded after a cancellation or protocol error, and no I/O operation
+    /// on it has timed out.
     pub fn is_alive(&self) -> bool {
-        self.state == ConnectionState::Ready && !self.is_discarded()
+        self.state == ConnectionState::Ready && !self.is_discarded() && !self.stream.is_poisoned()
     }
 
     async fn read_str(&mut self) -> Result<String> {
