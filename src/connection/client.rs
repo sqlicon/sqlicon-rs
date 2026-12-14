@@ -56,6 +56,47 @@ const MIN_FETCH_BUF_SIZE: u32 = 1024;
 /// Maximum fetch buffer size when the server did not negotiate `remove_64k_limit`.
 const LEGACY_MAX_FETCH_BUF_SIZE: u32 = 32_767;
 
+/// Environment variable overriding how long an idle `SQ_EOT` waits for more group data.
+const EOT_WAIT_ENV: &str = "SQLI_EOT_WAIT_MS";
+/// Default `SQ_EOT` grace period in milliseconds, matching libsqli's `sqli_eot_wait_ms`.
+const DEFAULT_EOT_WAIT_MS: u64 = 1;
+/// Upper bound accepted for `SQLI_EOT_WAIT_MS`; larger values fall back to the default.
+const MAX_EOT_WAIT_MS: u64 = 1000;
+
+/// Parses an `SQLI_EOT_WAIT_MS` value with libsqli's rules: unset, empty, malformed or
+/// out-of-range (above [`MAX_EOT_WAIT_MS`]) values yield [`DEFAULT_EOT_WAIT_MS`].
+fn parse_eot_wait_ms(value: Option<&str>) -> u64 {
+    let Some(text) = value else {
+        return DEFAULT_EOT_WAIT_MS;
+    };
+    match text.parse::<u64>() {
+        Ok(ms) if ms <= MAX_EOT_WAIT_MS => ms,
+        _ => DEFAULT_EOT_WAIT_MS,
+    }
+}
+
+fn eot_wait_ms_from_env() -> u64 {
+    let value = std::env::var(EOT_WAIT_ENV).ok();
+    parse_eot_wait_ms(value.as_deref())
+}
+
+/// What a dispatch turn must have received before an idle `SQ_EOT` may end it.
+///
+/// The server can emit a lone `SQ_EOT` ahead of the actual reply (observed after
+/// `SQ_DBOPEN`), so ending every turn at the first idle `SQ_EOT` leaves the real reply on
+/// the wire for the next request. Mirrors libsqli's `can_end_group` guard in
+/// `sqli_receive_dispatch`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TurnCompletion {
+    /// An idle `SQ_EOT` ends the turn.
+    #[default]
+    EndWhenIdle,
+    /// The turn ends only after `SQ_DONE` (or an error) has been received.
+    AwaitDone,
+    /// The turn ends only after `SQ_DONE` or at least one new tuple (fetch replies).
+    AwaitDoneOrRows,
+}
+
 #[derive(Default, Debug)]
 pub struct TurnResult {
     pub statement_type: u16,
@@ -70,6 +111,8 @@ pub struct TurnResult {
     pub saw_describe: bool,
     pub saw_eot: bool,
     pub require_eot: bool,
+    /// Minimum content required before an idle `SQ_EOT` may end this turn.
+    pub completion: TurnCompletion,
     pub saw_insert_error: bool,
     /// Optimizer cost estimate reported via `SQ_COST` (opcode 55), if received.
     pub cost: Option<QueryCost>,
@@ -87,6 +130,15 @@ pub struct TurnResult {
 }
 
 impl TurnResult {
+    /// Whether an idle `SQ_EOT` may end this turn, given the row count at turn start.
+    fn may_end_at_idle_eot(&self, start_rows: usize) -> bool {
+        match self.completion {
+            TurnCompletion::EndWhenIdle => true,
+            TurnCompletion::AwaitDone => self.saw_done,
+            TurnCompletion::AwaitDoneOrRows => self.saw_done || self.rows.len() > start_rows,
+        }
+    }
+
     /// Builds the buffered generated-keys [`QueryResult`] if `SQ_SGKDESCRIBE` was received.
     pub(crate) fn take_generated_keys(&mut self) -> Option<QueryResult> {
         let cols = self.generated_keys_columns.take()?;
@@ -176,6 +228,8 @@ pub struct Connection {
     cursor_holdability: CursorHoldability,
     trim_trailing_spaces: bool,
     strict_protocol: bool,
+    /// Grace period an idle `SQ_EOT` waits for more data of the same group.
+    eot_wait_ms: u64,
     /// Cached `SQ_GETROUTINE` handle for `function informix.ifx_lo_create(...)` plus the
     /// database name it was resolved for, as in libsqli's `sqli_conn_t` fastpath cache.
     lo_create_fphandle: i32,
@@ -447,13 +501,19 @@ impl Connection {
                 cursor_holdability: CursorHoldability::CloseAtCommit,
                 trim_trailing_spaces: true,
                 strict_protocol: false,
+                eot_wait_ms: eot_wait_ms_from_env(),
                 lo_create_fphandle: 0,
                 lo_create_dbname: String::new(),
                 lifecycle: Arc::new(AtomicU8::new(0)),
             };
 
-            // First turn for DBOPEN (reads DBOPEN_FLAGS, COMMAND, DONE, COST, etc. up to EOT)
-            conn.dispatch_turn(TurnResult::default()).await?;
+            // First turn for DBOPEN (reads DBOPEN_FLAGS, COMMAND, DONE, COST, etc. up to EOT).
+            // The server may send a lone SQ_EOT before the DONE, so the turn must wait for it.
+            let dbopen_turn = TurnResult {
+                completion: TurnCompletion::AwaitDone,
+                ..TurnResult::default()
+            };
+            conn.dispatch_turn(dbopen_turn).await?;
 
             // Drain any pending data from second turn if available
             conn.drain_pending_turns().await?;
@@ -475,6 +535,7 @@ impl Connection {
             cursor_holdability: CursorHoldability::CloseAtCommit,
             trim_trailing_spaces: true,
             strict_protocol: false,
+            eot_wait_ms: eot_wait_ms_from_env(),
             lo_create_fphandle: 0,
             lo_create_dbname: String::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
@@ -977,6 +1038,7 @@ impl Connection {
     /// Central dispatch loop for an Informix SQLI message turn.
     pub async fn dispatch_turn(&mut self, mut turn: TurnResult) -> Result<TurnResult> {
         let mut eof = false;
+        let start_rows = turn.rows.len();
 
         while !eof {
             let opcode = self.stream.read_u16().await?;
@@ -1021,10 +1083,12 @@ impl Connection {
                     turn.saw_eot = true;
                     if turn.require_eot {
                         eof = true;
-                    } else if let Some(_next) = self.stream.peek_u16(0).await? {
-                        // More data already buffered in this turn
-                    } else {
+                    } else if self.stream.peek_u16(self.eot_wait_ms).await?.is_some() {
+                        // More data of this turn arrived within the grace period.
+                    } else if turn.may_end_at_idle_eot(start_rows) {
                         eof = true;
+                    } else {
+                        trace!("idle SQ_EOT before required turn content; continuing to read");
                     }
                 }
                 13 => {
@@ -1787,6 +1851,7 @@ impl Connection {
 
             let mut turn = TurnResult::default();
             turn.columns = columns.clone();
+            turn.completion = TurnCompletion::AwaitDoneOrRows;
             turn = self.dispatch_turn(turn).await?;
 
             all_rows.extend(turn.rows);
@@ -1873,6 +1938,7 @@ impl Connection {
 
             let mut turn = TurnResult::default();
             turn.columns = columns.clone();
+            turn.completion = TurnCompletion::AwaitDoneOrRows;
             turn = self.dispatch_turn(turn).await?;
 
             all_rows.extend(turn.rows);
@@ -2020,6 +2086,7 @@ impl Connection {
 
         let mut turn = TurnResult::default();
         turn.columns = columns.to_vec();
+        turn.completion = TurnCompletion::AwaitDoneOrRows;
         let mut turn = self.dispatch_turn(turn).await?;
 
         // Legacy BYTE/TEXT tuple data carries only the 56-byte locator descriptor. The cursor
@@ -3575,6 +3642,7 @@ mod protocol_hardening_tests {
             cursor_holdability: CursorHoldability::CloseAtCommit,
             trim_trailing_spaces: true,
             strict_protocol: false,
+            eot_wait_ms: 0,
             lo_create_fphandle: -1,
             lo_create_dbname: String::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
@@ -3638,6 +3706,100 @@ mod protocol_hardening_tests {
                 cost: 0x000D_000E,
             })
         );
+    }
+
+    /// Writes an `SQ_DONE` (narrow row-id layout) for `rows` affected rows, followed by `SQ_EOT`.
+    fn put_done_and_eot(wire: &mut BytesMut, rows: i32) {
+        wire.put_u16(Opcode::Done as u16);
+        wire.put_u16(0); // warnings
+        wire.put_i32(rows);
+        wire.put_i32(0); // row id
+        wire.put_u32(0); // errd1
+        wire.put_u16(Opcode::Eot as u16);
+    }
+
+    #[test]
+    fn eot_wait_ms_parsing_matches_libsqli_rules() {
+        assert_eq!(parse_eot_wait_ms(None), DEFAULT_EOT_WAIT_MS);
+        assert_eq!(parse_eot_wait_ms(Some("")), DEFAULT_EOT_WAIT_MS);
+        assert_eq!(parse_eot_wait_ms(Some("abc")), DEFAULT_EOT_WAIT_MS);
+        assert_eq!(parse_eot_wait_ms(Some("-1")), DEFAULT_EOT_WAIT_MS);
+        assert_eq!(parse_eot_wait_ms(Some("1001")), DEFAULT_EOT_WAIT_MS);
+        assert_eq!(parse_eot_wait_ms(Some("0")), 0);
+        assert_eq!(parse_eot_wait_ms(Some("1000")), 1000);
+    }
+
+    #[test]
+    fn idle_eot_end_rule_per_turn_completion() {
+        let mut turn = TurnResult::default();
+        assert!(turn.may_end_at_idle_eot(0));
+
+        turn.completion = TurnCompletion::AwaitDone;
+        assert!(!turn.may_end_at_idle_eot(0));
+        turn.saw_done = true;
+        assert!(turn.may_end_at_idle_eot(0));
+
+        let mut fetch = TurnResult {
+            completion: TurnCompletion::AwaitDoneOrRows,
+            ..TurnResult::default()
+        };
+        fetch.rows.push(Row::new(Vec::new(), Vec::new()));
+        // Rows carried in from an earlier turn do not count as new tuples.
+        assert!(!fetch.may_end_at_idle_eot(1));
+        assert!(fetch.may_end_at_idle_eot(0));
+    }
+
+    #[tokio::test]
+    async fn await_done_turn_does_not_end_at_lone_leading_eot() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        // Observed DBOPEN reply shape: a lone SQ_EOT, then SQ_DONE + SQ_EOT.
+        let mut wire = BytesMut::new();
+        wire.put_u16(Opcode::Eot as u16);
+        put_done_and_eot(&mut wire, 0);
+        server_io.write_all(&wire).await.unwrap();
+
+        let turn = TurnResult {
+            completion: TurnCompletion::AwaitDone,
+            ..TurnResult::default()
+        };
+        let turn = conn.dispatch_turn(turn).await.unwrap();
+        assert!(turn.saw_done);
+        // Nothing of the reply may be left over for the next request.
+        assert_eq!(conn.stream.peek_u16(0).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn await_done_turn_keeps_reading_after_idle_eot() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        // Only the lone SQ_EOT arrives before the peer closes: the turn must not report
+        // success, because the DONE it requires never came.
+        let lone_eot = (Opcode::Eot as u16).to_be_bytes();
+        server_io.write_all(&lone_eot).await.unwrap();
+        server_io.shutdown().await.unwrap();
+
+        let turn = TurnResult {
+            completion: TurnCompletion::AwaitDone,
+            ..TurnResult::default()
+        };
+        let res = conn.dispatch_turn(turn).await;
+        assert!(matches!(res, Err(Error::Io(_))), "got {res:?}");
+    }
+
+    #[tokio::test]
+    async fn default_turn_still_ends_at_idle_eot() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let lone_eot = (Opcode::Eot as u16).to_be_bytes();
+        server_io.write_all(&lone_eot).await.unwrap();
+
+        let turn = conn.dispatch_turn(TurnResult::default()).await.unwrap();
+        assert!(turn.saw_eot);
+        assert!(!turn.saw_done);
     }
 
     #[tokio::test]
