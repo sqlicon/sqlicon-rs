@@ -378,4 +378,12 @@ impl SqliStream {
             InnerStream::Tls(s) => s.as_raw_socket(),
         }
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn from_unix_stream(stream: UnixStream) -> Self {
+        Self {
+            stream: InnerStream::Unix(stream),
+            buf: BytesMut::with_capacity(4096),
+        }
+    }
 }

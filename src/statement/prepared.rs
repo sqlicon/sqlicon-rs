@@ -2,6 +2,7 @@
 
 use crate::protocol::constants::{STMT_SELECT, STMT_SELECT_RETURNING};
 use crate::result::column::ColumnInfo;
+use crate::result::QueryCost;
 use crate::types::column_type::ColumnType;
 
 /// Represents a prepared statement handle on the Informix server.
@@ -14,6 +15,7 @@ pub struct PreparedStatement {
     pub(crate) statement_type: u16,
     pub(crate) parameter_count: usize,
     pub(crate) columns: Vec<ColumnInfo>,
+    pub(crate) cost: Option<QueryCost>,
 }
 
 impl PreparedStatement {
@@ -29,7 +31,19 @@ impl PreparedStatement {
             statement_type,
             parameter_count,
             columns,
+            cost: None,
         }
+    }
+
+    /// Attaches the optimizer cost reported by `SQ_COST` during `PREPARE`.
+    pub(crate) fn with_cost(mut self, cost: Option<QueryCost>) -> Self {
+        self.cost = cost;
+        self
+    }
+
+    /// Returns the optimizer cost estimate reported by the server via `SQ_COST`, if any.
+    pub fn cost(&self) -> Option<QueryCost> {
+        self.cost
     }
 
     /// Returns the internal server statement identifier (`SQ_ID`).

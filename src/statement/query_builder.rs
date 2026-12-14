@@ -39,16 +39,48 @@ impl<'q> Query<'q> {
         self
     }
 
-    /// Prepares and runs a non-row-returning statement (INSERT/UPDATE/DELETE/DDL).
+    /// Prepares and runs a non-row-returning statement (INSERT/UPDATE/DELETE/DDL),
+    /// releasing the server statement handle afterwards.
+    ///
+    /// # Errors
+    /// Returns any error from preparing, executing, or closing the statement.
     pub async fn execute(self, conn: &mut Connection) -> Result<ExecuteResult> {
         let stmt = conn.prepare(self.sql).await?;
-        conn.execute_stmt(&stmt, &self.params).await
+        let stmt_id = stmt.id();
+        match conn.execute_stmt(&stmt, &self.params).await {
+            Ok(result) => {
+                conn.close_statement(stmt_id).await?;
+                Ok(result)
+            }
+            Err(err) => {
+                // Best-effort release of the server statement handle; the primary execution
+                // error takes precedence if closing also fails.
+                let _ = conn.close_statement(stmt_id).await;
+                Err(err)
+            }
+        }
     }
 
-    /// Prepares and runs a row-returning statement, fetching every row.
+    /// Prepares and runs a row-returning statement, fetching every row and releasing the
+    /// server statement handle afterwards.
+    ///
+    /// # Errors
+    /// Returns any error from preparing, querying, or closing the statement.
     pub async fn fetch_all(self, conn: &mut Connection) -> Result<QueryResult> {
         let stmt = conn.prepare(self.sql).await?;
-        conn.query_stmt(&stmt, &self.params).await
+        let stmt_id = stmt.id();
+        match conn.query_stmt(&stmt, &self.params).await {
+            Ok(result) => {
+                conn.close_statement(stmt_id).await?;
+                Ok(result)
+            }
+            Err(err) => {
+                // Best-effort release of the server statement handle; the primary query
+                // error takes precedence if closing also fails.
+                let _ = conn.close_statement(stmt_id).await;
+                Err(err)
+            }
+        }
     }
 
     /// Fetches exactly one row, or [`Error::Eof`] if the statement returned none.

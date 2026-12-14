@@ -3,6 +3,15 @@
 use crate::result::column::ColumnInfo;
 use crate::result::row::Row;
 
+/// Optimizer cost estimate reported by the server via `SQ_COST` (opcode 55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryCost {
+    /// Estimated number of rows the server expects the query to return.
+    pub estimated_rows: u32,
+    /// Server-estimated relative query execution cost.
+    pub cost: u32,
+}
+
 /// Complete result set of an Informix query execution, containing schema metadata,
 /// row tuples, and server status indicators.
 ///

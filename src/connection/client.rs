@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::protocol::constants::*;
 use crate::protocol::opcodes::Opcode;
 use crate::result::column::ColumnInfo;
-use crate::result::resultset::{ExecuteResult, QueryResult};
+use crate::result::resultset::{ExecuteResult, QueryCost, QueryResult};
 use crate::result::row::Row;
 use crate::statement::{CallResult, CallStatement, PreparedStatement};
 use crate::transport::SqliStream;
@@ -46,6 +46,11 @@ pub enum ConnectionState {
     Error,
 }
 
+/// Minimum fetch buffer size sent in `SQ_NFETCH`/`SQ_SFETCH` requests, matching `libsqli`.
+const MIN_FETCH_BUF_SIZE: u32 = 1024;
+/// Maximum fetch buffer size when the server did not negotiate `remove_64k_limit`.
+const LEGACY_MAX_FETCH_BUF_SIZE: u32 = 32_767;
+
 #[derive(Default, Debug)]
 pub struct TurnResult {
     pub statement_type: u16,
@@ -56,6 +61,11 @@ pub struct TurnResult {
     pub row_id: i64,
     pub warnings: u16,
     pub saw_done: bool,
+    pub saw_describe: bool,
+    pub saw_eot: bool,
+    pub require_eot: bool,
+    /// Optimizer cost estimate reported via `SQ_COST` (opcode 55), if received.
+    pub cost: Option<QueryCost>,
     /// Generated SERIAL/SERIAL8/BIGSERIAL id, from the DONE `errd1` field or
     /// a trailing SQ_INSERTDONE (opcode 94) payload.
     pub generated_serial: Option<i64>,
@@ -117,21 +127,6 @@ pub fn is_likely_opcode(v: u16) -> bool {
         | 81 // SQLI_SQ_INFO
         | 94 // SQLI_SQ_INSERTDONE
         | 99 // SQLI_SQ_XACTSTAT
-    )
-}
-
-pub fn is_cost_follow_opcode(v: u16) -> bool {
-    matches!(
-        v,
-        12   // SQ_EOT
-        | 15 // SQ_DONE
-        | 13 // SQ_ERR
-        | 14 // SQ_TUPLE
-        | 8  // SQ_DESCRIBE
-        | 81 // SQ_INFO
-        | 94 // SQ_INSERTDONE
-        | 99 // SQ_XACTSTAT
-        | 56 // SQ_EXIT
     )
 }
 
@@ -471,9 +466,10 @@ impl Connection {
         Ok(())
     }
 
-    /// Returns `true` if the connection state is currently [`ConnectionState::Ready`].
+    /// Returns `true` if the connection is in [`ConnectionState::Ready`] and has not been
+    /// permanently discarded after a cancellation or protocol error.
     pub fn is_alive(&self) -> bool {
-        self.state == ConnectionState::Ready
+        self.state == ConnectionState::Ready && !self.is_discarded()
     }
 
     async fn read_str(&mut self) -> Result<String> {
@@ -488,15 +484,26 @@ impl Connection {
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
 
-    async fn handle_cost(&mut self) -> Result<()> {
-        if let Some(next) = self.stream.peek_u16(10).await? {
-            if is_cost_follow_opcode(next) {
-                return Ok(());
-            }
+    /// Returns the effective fetch buffer size clamped to `[MIN_FETCH_BUF_SIZE, max]`
+    /// according to negotiated server capabilities (`remove_64k_limit`).
+    fn effective_fetch_buf_size(&self) -> u32 {
+        let configured = self.params.fetch_buf_size.max(MIN_FETCH_BUF_SIZE);
+        if self.capabilities.remove_64k_limit {
+            configured
+        } else {
+            configured.min(LEGACY_MAX_FETCH_BUF_SIZE)
         }
-        let _est_rows = self.stream.read_u32().await?;
-        let _cost = self.stream.read_u32().await?;
-        Ok(())
+    }
+
+    async fn handle_cost(&mut self) -> Result<QueryCost> {
+        // SQ_COST always carries two 32-bit big-endian integers (estimated_rows, cost).
+        // Never peek-guess message boundaries from their numeric bytes (mirrors libsqli 7d4909c).
+        let estimated_rows = self.stream.read_u32().await?;
+        let cost = self.stream.read_u32().await?;
+        Ok(QueryCost {
+            estimated_rows,
+            cost,
+        })
     }
 
     async fn drain_info(&mut self) -> Result<()> {
@@ -576,7 +583,9 @@ impl Connection {
         loop {
             let opcode = self.stream.read_u16().await?;
             match opcode {
-                x if x == Opcode::Cost as u16 => self.handle_cost().await?,
+                x if x == Opcode::Cost as u16 => {
+                    let _ = self.handle_cost().await?;
+                }
                 x if x == Opcode::Info as u16 => self.drain_info().await?,
                 x if x == Opcode::Blob as u16 => {
                     let chunk_len = self.stream.read_u16().await? as usize;
@@ -658,7 +667,9 @@ impl Connection {
 
     pub async fn drain_pending_turns(&mut self) -> Result<()> {
         for _ in 0..8 {
-            if let Some(_next) = self.stream.peek_u16(15).await? {
+            // Non-blocking poll (0ms): inspect only already-available optional response groups
+            // without stalling before PREPARE/fastpath calls (mirrors libsqli e949a81).
+            if let Some(_next) = self.stream.peek_u16(0).await? {
                 self.dispatch_turn(TurnResult::default()).await?;
             } else {
                 break;
@@ -698,6 +709,7 @@ impl Connection {
                 }
                 8 => {
                     // SQ_DESCRIBE
+                    turn.saw_describe = true;
                     turn.statement_type = self.stream.read_u16().await?;
                     turn.statement_id = self.stream.read_u16().await?;
                     let _cost_raw = self.stream.read_u32().await?;
@@ -796,8 +808,11 @@ impl Connection {
                 }
                 12 => {
                     // SQ_EOT
-                    if let Some(_next) = self.stream.peek_u16(10).await? {
-                        // More data follow in this turn
+                    turn.saw_eot = true;
+                    if turn.require_eot {
+                        eof = true;
+                    } else if let Some(_next) = self.stream.peek_u16(0).await? {
+                        // More data already buffered in this turn
                     } else {
                         eof = true;
                     }
@@ -852,11 +867,11 @@ impl Connection {
 
                     // Drain trailing SQ_COST, SQ_INFO, SQ_DBOPEN_FLAGS, SQ_EOT if already buffered
                     loop {
-                        if let Some(next) = self.stream.peek_u16(10).await? {
+                        if let Some(next) = self.stream.peek_u16(0).await? {
                             match next {
                                 55 => {
                                     self.stream.read_u16().await?;
-                                    self.handle_cost().await?;
+                                    turn.cost = Some(self.handle_cost().await?);
                                 }
                                 81 => {
                                     self.stream.read_u16().await?;
@@ -868,6 +883,7 @@ impl Connection {
                                 }
                                 12 => {
                                     self.stream.read_u16().await?;
+                                    turn.saw_eot = true;
                                     break;
                                 }
                                 _ => break,
@@ -878,7 +894,9 @@ impl Connection {
                     }
 
                     turn.saw_done = true;
-                    eof = true;
+                    if !turn.require_eot || turn.saw_eot {
+                        eof = true;
+                    }
                 }
                 25 => {
                     // SQ_TUPID
@@ -895,7 +913,7 @@ impl Connection {
                 }
                 55 => {
                     // SQ_COST
-                    self.handle_cost().await?;
+                    turn.cost = Some(self.handle_cost().await?);
                 }
                 56 => {
                     // SQ_EXIT
@@ -940,7 +958,7 @@ impl Connection {
         self.ensure_not_discarded()?;
         self.drain_pending_turns().await?;
 
-        let qmarks = sql.chars().filter(|&c| c == '?').count() as u16;
+        let qmarks = crate::statement::sql_lexer::count_sql_placeholders(sql)?;
         let sql_bytes = crate::types::charset::encode_string_to_db(sql, Some(&self.params.db_locale))?;
 
         let mut pkt = BytesMut::with_capacity(16 + sql_bytes.len());
@@ -965,14 +983,23 @@ impl Connection {
         self.stream.write_all(&pkt).await?;
         self.stream.flush().await?;
 
-        let turn = self.dispatch_turn(TurnResult::default()).await?;
+        let mut initial_turn = TurnResult::default();
+        initial_turn.require_eot = true;
+        let turn = self.dispatch_turn(initial_turn).await?;
+        if !turn.saw_describe || !turn.saw_eot {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(Error::Protocol(
+                "incomplete PREPARE response: expected DESCRIBE and EOT".into(),
+            ));
+        }
 
         Ok(PreparedStatement::new(
             turn.statement_id,
             turn.statement_type,
-            qmarks as usize,
+            usize::from(qmarks),
             turn.columns,
-        ))
+        )
+        .with_cost(turn.cost))
     }
 
     /// Executes a non-query DDL or DML statement (INSERT, UPDATE, DELETE, CREATE, DROP, etc.)
@@ -1004,14 +1031,22 @@ impl Connection {
         self.stream.write_all(&exec_pkt).await?;
         self.stream.flush().await?;
 
-        let turn = self.dispatch_turn(TurnResult::default()).await?;
-        if stmt.is_query() {
-            self.close_statement(stmt_id).await?;
+        let turn_res = self.dispatch_turn(TurnResult::default()).await;
+        match turn_res {
+            Ok(turn) => {
+                self.close_statement(stmt_id).await?;
+                Ok(ExecuteResult {
+                    rows_affected: turn.rows_affected,
+                    generated_serial: turn.generated_serial,
+                })
+            }
+            Err(err) => {
+                // Best-effort release of the server statement handle; the primary execution
+                // error takes precedence if closing also fails.
+                let _ = self.close_statement(stmt_id).await;
+                Err(err)
+            }
         }
-        Ok(ExecuteResult {
-            rows_affected: turn.rows_affected,
-            generated_serial: turn.generated_serial,
-        })
     }
 
     /// Streams the actual bytes for any parameter bound against a server-declared legacy
@@ -1232,7 +1267,7 @@ impl Connection {
         loop {
             let prev_count = all_rows.len();
 
-            let fetch_bufsize = 32768u32;
+            let fetch_bufsize = self.effective_fetch_buf_size();
             let mut fetch_pkt = BytesMut::with_capacity(16);
             fetch_pkt.put_u16(Opcode::Id as u16);
             fetch_pkt.put_u16(stmt_id);
@@ -1314,7 +1349,7 @@ impl Connection {
         loop {
             let prev_count = all_rows.len();
 
-            let fetch_bufsize = 32768u32;
+            let fetch_bufsize = self.effective_fetch_buf_size();
             let mut fetch_pkt = BytesMut::with_capacity(16);
             fetch_pkt.put_u16(Opcode::Id as u16);
             fetch_pkt.put_u16(stmt_id);
@@ -1395,7 +1430,7 @@ impl Connection {
 
     /// Fetches a batch of rows from an open cursor.
     pub(crate) async fn fetch_turn(&mut self, stmt_id: u16, columns: &[crate::result::ColumnInfo]) -> Result<TurnResult> {
-        let fetch_bufsize = 32768u32;
+        let fetch_bufsize = self.effective_fetch_buf_size();
         let mut fetch_pkt = BytesMut::with_capacity(16);
         fetch_pkt.put_u16(Opcode::Id as u16);
         fetch_pkt.put_u16(stmt_id);
@@ -1437,7 +1472,7 @@ impl Connection {
         direction: u16,
         index: i32,
     ) -> Result<TurnResult> {
-        let fetch_bufsize = 32768u32;
+        let fetch_bufsize = self.effective_fetch_buf_size();
         let mut pkt = BytesMut::with_capacity(20);
         pkt.put_u16(Opcode::Id as u16);
         pkt.put_u16(stmt_id);
@@ -2687,62 +2722,6 @@ impl BatchResult {
     }
 }
 
-/// Cancellation handle to interrupt active queries on a connection out-of-band.
-#[derive(Debug, Clone, Copy)]
-pub struct CancelHandle {
-    #[cfg(unix)]
-    fd: std::os::unix::io::RawFd,
-    #[cfg(windows)]
-    socket: std::os::windows::io::RawSocket,
-}
-
-impl CancelHandle {
-    /// Sends an urgent out-of-band TCP cancellation byte to interrupt the running query.
-    ///
-    /// Uses native OS urgent data:
-    /// - On Unix: `libc::send(fd, ..., MSG_OOB)`
-    /// - On Windows: Winsock `send(socket, ..., MSG_OOB)`
-    pub fn cancel(&self) -> Result<()> {
-        let interrupt_byte = 0x42u8;
-
-        #[cfg(unix)]
-        {
-            let sent = unsafe {
-                libc::send(
-                    self.fd,
-                    &interrupt_byte as *const _ as *const libc::c_void,
-                    1,
-                    libc::MSG_OOB | libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                )
-            };
-            if sent == 1 {
-                Ok(())
-            } else {
-                Err(Error::Io(std::io::Error::last_os_error()))
-            }
-        }
-
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::Networking::WinSock::{send, MSG_OOB, SOCKET, SOCKET_ERROR};
-            let sent = unsafe {
-                send(
-                    self.socket as SOCKET,
-                    &interrupt_byte as *const u8,
-                    1,
-                    MSG_OOB as i32,
-                )
-            };
-            if sent != SOCKET_ERROR && sent == 1 {
-                Ok(())
-            } else {
-                Err(Error::Io(std::io::Error::last_os_error()))
-            }
-        }
-    }
-}
-
-
 #[cfg(test)]
 mod generated_serial_tests {
     use super::*;
@@ -2799,5 +2778,112 @@ mod generated_serial_tests {
 
         buf[0..2].copy_from_slice(&(-1i16).to_be_bytes());
         assert_eq!(decode_ifx_int8_serial(&buf), Some(i64::MIN));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod protocol_hardening_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixStream;
+
+    fn make_mock_connection(
+        client_stream: UnixStream,
+        params: ConnectParams,
+        remove_64k_limit: bool,
+    ) -> Connection {
+        let mut capabilities = ServerCapabilities::default();
+        capabilities.remove_64k_limit = remove_64k_limit;
+        Connection {
+            stream: SqliStream::from_unix_stream(client_stream),
+            params,
+            capabilities,
+            state: ConnectionState::Ready,
+            in_transaction: false,
+            autocommit: true,
+            in_batch: false,
+            lo_create_fphandle: -1,
+            lo_create_dbname: String::new(),
+            lifecycle: Arc::new(AtomicU8::new(0)),
+        }
+    }
+
+    #[tokio::test]
+    async fn discarded_connection_reports_not_alive() {
+        let (client_io, _server_io) = UnixStream::pair().unwrap();
+        let conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        assert!(conn.is_alive());
+
+        conn.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+        assert!(conn.is_discarded());
+        assert!(!conn.is_alive());
+    }
+
+    #[tokio::test]
+    async fn effective_fetch_buf_size_honors_params_and_legacy_cap() {
+        let (client_io, _server_io) = UnixStream::pair().unwrap();
+        let mut params = ConnectParams::default();
+        params.fetch_buf_size = 65_536;
+        let conn = make_mock_connection(client_io, params.clone(), true);
+        assert_eq!(conn.effective_fetch_buf_size(), 65_536);
+
+        let (client_io2, _server_io2) = UnixStream::pair().unwrap();
+        let legacy_conn = make_mock_connection(client_io2, params, false);
+        assert_eq!(legacy_conn.effective_fetch_buf_size(), LEGACY_MAX_FETCH_BUF_SIZE);
+
+        let (client_io3, _server_io3) = UnixStream::pair().unwrap();
+        let mut tiny_params = ConnectParams::default();
+        tiny_params.fetch_buf_size = 64;
+        let tiny_conn = make_mock_connection(client_io3, tiny_params, true);
+        assert_eq!(tiny_conn.effective_fetch_buf_size(), MIN_FETCH_BUF_SIZE);
+    }
+
+    #[tokio::test]
+    async fn sq_cost_parses_opcode_shaped_values_without_heuristics() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        // Send SQ_COST (55) whose two 32-bit payload fields start with SQ_EOT (12) and SQ_DONE (15),
+        // followed by SQ_EOT (12). With the old opcode heuristic this would misparse the payload!
+        let mut wire = BytesMut::new();
+        wire.put_u16(Opcode::Cost as u16);
+        wire.put_u32(0x000C_000F); // estimated_rows starting with 0x000C (SQ_EOT)
+        wire.put_u32(0x000D_000E); // cost starting with 0x000D (SQ_ERR)
+        wire.put_u16(Opcode::Eot as u16);
+
+        server_io.write_all(&wire).await.unwrap();
+        server_io.flush().await.unwrap();
+
+        let mut turn = TurnResult::default();
+        turn.require_eot = true;
+        let turn = conn.dispatch_turn(turn).await.unwrap();
+        assert!(turn.saw_eot);
+        assert_eq!(
+            turn.cost,
+            Some(QueryCost {
+                estimated_rows: 0x000C_000F,
+                cost: 0x000D_000E,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_prepare_without_describe_discards_connection() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        // Server replies with only SQ_EOT (no SQ_DESCRIBE).
+        let server_task = tokio::spawn(async move {
+            let mut reply = BytesMut::new();
+            reply.put_u16(Opcode::Eot as u16);
+            server_io.write_all(&reply).await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        let res = conn.prepare("SELECT 1").await;
+        server_task.await.unwrap();
+        assert!(matches!(res, Err(Error::Protocol(_))));
+        assert!(conn.is_discarded());
+        assert!(!conn.is_alive());
     }
 }

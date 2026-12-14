@@ -1,7 +1,7 @@
 //! Parameter binding types for Informix Prepared Statements.
 
 use crate::connection::sblob::{SblobHandle, SblobType};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::types::column_type::ColumnType;
 use crate::types::date::{date_encode_wire, Date};
 use crate::types::datetime::{datetime_encode_wire, interval_encode_wire, DateTime, Interval};
@@ -197,20 +197,26 @@ impl ParameterValue {
                 buf.put_u16(0); // encoded_length = 0
             }
             Self::Bytes(b) => {
+                let total_len = u32::try_from(b.len()).map_err(|_| {
+                    Error::OutOfRange("legacy BYTE parameter exceeds 4 GiB wire limit".into())
+                })?;
                 buf.put_u16(0); // null_indicator = 0
                 buf.put_u16(56); // encoded_length = 56
                 let mut desc = [0u8; 56];
-                desc[16..20].copy_from_slice(&(b.len() as u32).to_be_bytes());
+                desc[16..20].copy_from_slice(&total_len.to_be_bytes());
                 buf.put_slice(&desc);
             }
             Self::String(s) => {
+                let raw_len = if server_type == Some(ColumnType::Text) {
+                    crate::types::charset::encode_string_to_db(s, db_locale)?.len()
+                } else {
+                    s.len()
+                };
+                let total_len = u32::try_from(raw_len).map_err(|_| {
+                    Error::OutOfRange("legacy TEXT parameter exceeds 4 GiB wire limit".into())
+                })?;
                 buf.put_u16(0);
                 buf.put_u16(56);
-                let total_len = if server_type == Some(ColumnType::Text) {
-                    crate::types::charset::encode_string_to_db(s, db_locale)?.len() as u32
-                } else {
-                    s.len() as u32
-                };
                 let mut desc = [0u8; 56];
                 desc[16..20].copy_from_slice(&total_len.to_be_bytes());
                 buf.put_slice(&desc);
@@ -252,21 +258,27 @@ impl ParameterValue {
                 buf.put_f64(*v);
             }
             Self::String(s) => {
+                let encoded_bytes = crate::types::charset::encode_string_to_db(s, db_locale)?;
+                let slen = u16::try_from(encoded_bytes.len()).map_err(|_| {
+                    Error::OutOfRange(
+                        "VARCHAR parameter exceeds 65535-byte wire length limit".into(),
+                    )
+                })?;
                 buf.put_u16(13); // type VARCHAR
                 buf.put_u16(0);
-                let encoded_bytes = crate::types::charset::encode_string_to_db(s, db_locale)?;
-                let slen = encoded_bytes.len() as u16;
                 buf.put_u16(slen);
                 buf.put_u16(slen);
                 buf.put_slice(&encoded_bytes);
-                if (2 + slen as usize) % 2 != 0 {
+                if (2usize.saturating_add(usize::from(slen))) % 2 != 0 {
                     buf.put_u8(0);
                 }
             }
             Self::Bytes(b) => {
+                let blen = u16::try_from(b.len()).map_err(|_| {
+                    Error::OutOfRange("BYTE parameter exceeds 65535-byte wire length limit".into())
+                })?;
                 buf.put_u16(11); // type BYTE
                 buf.put_u16(0);
-                let blen = b.len() as u16;
                 buf.put_u16(blen);
                 buf.put_slice(b);
                 if blen % 2 != 0 {
@@ -274,65 +286,65 @@ impl ParameterValue {
                 }
             }
             Self::Date(d) => {
+                let mut dbuf = [0u8; 4];
+                date_encode_wire(d, &mut dbuf)?;
                 buf.put_u16(7); // type DATE
                 buf.put_u16(0);
                 buf.put_u16(0);
-                let mut dbuf = [0u8; 4];
-                let _ = date_encode_wire(d, &mut dbuf);
                 buf.put_slice(&dbuf);
             }
             Self::Decimal(dec, qualifier) => {
+                let mut out = [0u8; 18];
+                let mut len = decimal_encode_wire(dec, *qualifier, &mut out)?;
+                while len > 1 && out.get(len - 1) == Some(&0) {
+                    len -= 1;
+                }
+                let wire_len = u16::try_from(len).map_err(|_| {
+                    Error::OutOfRange("encoded DECIMAL exceeds u16 wire length".into())
+                })?;
                 buf.put_u16(5); // type DECIMAL
                 buf.put_u16(0);
                 buf.put_u16(*qualifier);
-                let mut out = [0u8; 18];
-                if let Ok(mut len) = decimal_encode_wire(dec, *qualifier, &mut out) {
-                    while len > 1 && out[len - 1] == 0 {
-                        len -= 1;
-                    }
-                    buf.put_u16(len as u16);
-                    buf.put_slice(&out[..len]);
-                    if len % 2 != 0 {
-                        buf.put_u8(0);
-                    }
-                } else {
-                    buf.put_u16(0);
+                buf.put_u16(wire_len);
+                buf.put_slice(&out[..len]);
+                if len % 2 != 0 {
+                    buf.put_u8(0);
                 }
             }
             Self::DateTime(dt, qualifier) => {
+                let mut out = [0u8; 12];
+                let mut len = datetime_encode_wire(dt, *qualifier, &mut out)?;
+                while len > 1 && out.get(len - 1) == Some(&0) {
+                    len -= 1;
+                }
+                let wire_len = u16::try_from(len).map_err(|_| {
+                    Error::OutOfRange("encoded DATETIME exceeds u16 wire length".into())
+                })?;
                 buf.put_u16(10); // type DATETIME
                 buf.put_u16(0);
                 buf.put_u16(*qualifier);
-                let mut out = [0u8; 12];
-                if let Ok(mut len) = datetime_encode_wire(dt, *qualifier, &mut out) {
-                    while len > 1 && out[len - 1] == 0 {
-                        len -= 1;
-                    }
-                    buf.put_u16(len as u16);
-                    buf.put_slice(&out[..len]);
-                    if len % 2 != 0 {
-                        buf.put_u8(0);
-                    }
-                } else {
-                    buf.put_u16(0);
+                buf.put_u16(wire_len);
+                buf.put_slice(&out[..len]);
+                if len % 2 != 0 {
+                    buf.put_u8(0);
                 }
             }
             Self::Interval(it, qualifier) => {
+                let mut out = [0u8; 12];
+                let mut len = interval_encode_wire(it, *qualifier, &mut out)?;
+                while len > 1 && out.get(len - 1) == Some(&0) {
+                    len -= 1;
+                }
+                let wire_len = u16::try_from(len).map_err(|_| {
+                    Error::OutOfRange("encoded INTERVAL exceeds u16 wire length".into())
+                })?;
                 buf.put_u16(14); // type INTERVAL
                 buf.put_u16(0);
                 buf.put_u16(*qualifier);
-                let mut out = [0u8; 12];
-                if let Ok(mut len) = interval_encode_wire(it, *qualifier, &mut out) {
-                    while len > 1 && out[len - 1] == 0 {
-                        len -= 1;
-                    }
-                    buf.put_u16(len as u16);
-                    buf.put_slice(&out[..len]);
-                    if len % 2 != 0 {
-                        buf.put_u8(0);
-                    }
-                } else {
-                    buf.put_u16(0);
+                buf.put_u16(wire_len);
+                buf.put_slice(&out[..len]);
+                if len % 2 != 0 {
+                    buf.put_u8(0);
                 }
             }
             Self::Sblob(sblob_type, locator_bytes) => {
@@ -479,6 +491,61 @@ mod legacy_lob_bind_tests {
         let entry = encode(&p, None);
         assert_eq!(u16::from_be_bytes([entry[0], entry[1]]), 11); // SQLI_TYPE_BYTE default
         assert_ne!(entry.len(), 6 + 56); // not the 56-byte descriptor path
+    }
+
+    #[test]
+    fn invalid_decimal_and_temporal_qualifiers_return_err_without_mutating_buf() {
+        use crate::types::datetime::{TemporalField, TemporalRange};
+
+        let mut buf = BytesMut::new();
+        let bad_dec = ParameterValue::Decimal(Decimal::from_i64(42, 0), 0);
+        assert!(bad_dec.encode_into(&mut buf).is_err());
+        assert!(buf.is_empty());
+
+        let range = TemporalRange {
+            first: TemporalField::Year,
+            last: TemporalField::Second,
+            fractional_digits: 0,
+        };
+        let bad_dt = ParameterValue::DateTime(DateTime::null(range), 0);
+        assert!(bad_dt.encode_into(&mut buf).is_err());
+        assert!(buf.is_empty());
+
+        let bad_iv = ParameterValue::Interval(
+            Interval {
+                range,
+                years: 0,
+                months: 0,
+                days: 0,
+                hours: 0,
+                minutes: 0,
+                seconds: 0,
+                nanosecond: 0,
+                negative: false,
+                is_null: true,
+            },
+            0,
+        );
+        assert!(bad_iv.encode_into(&mut buf).is_err());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn oversized_string_and_bytes_return_out_of_range() {
+        let mut buf = BytesMut::new();
+        let big_bytes = ParameterValue::Bytes(vec![0u8; usize::from(u16::MAX) + 1]);
+        assert!(matches!(
+            big_bytes.encode_into(&mut buf),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(buf.is_empty());
+
+        let big_str = ParameterValue::String("a".repeat(usize::from(u16::MAX) + 1));
+        assert!(matches!(
+            big_str.encode_into(&mut buf),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(buf.is_empty());
     }
 }
 
