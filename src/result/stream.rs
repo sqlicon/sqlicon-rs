@@ -17,6 +17,10 @@ pub struct RowStream<'a> {
     columns: Vec<ColumnInfo>,
     buffered_rows: VecDeque<Row>,
     done: bool,
+    /// When `true` (`query_stream`), closing releases the statement handle too; when `false`
+    /// (`query_stmt_stream`), closing only closes the cursor so the caller can reuse the
+    /// prepared statement.
+    owns_statement: bool,
 }
 
 impl<'a> RowStream<'a> {
@@ -25,12 +29,22 @@ impl<'a> RowStream<'a> {
         stmt_id: u16,
         columns: Vec<ColumnInfo>,
     ) -> Self {
+        Self::with_ownership(conn, stmt_id, columns, true)
+    }
+
+    pub(crate) fn with_ownership(
+        conn: &'a mut Connection,
+        stmt_id: u16,
+        columns: Vec<ColumnInfo>,
+        owns_statement: bool,
+    ) -> Self {
         Self {
             conn: Some(conn),
             stmt_id,
             columns,
             buffered_rows: VecDeque::new(),
             done: false,
+            owns_statement,
         }
     }
 
@@ -63,8 +77,12 @@ impl<'a> RowStream<'a> {
 
         if turn.saw_done || turn.rows.is_empty() {
             self.done = true;
-            // Statement cursor cleanup
-            let _ = conn.close_statement(self.stmt_id).await;
+            // Best-effort cursor/statement cleanup at natural end of stream.
+            if self.owns_statement {
+                let _ = conn.close_statement(self.stmt_id).await;
+            } else {
+                let _ = conn.close_cursor(self.stmt_id).await;
+            }
         }
 
         for row in turn.rows {
@@ -74,12 +92,20 @@ impl<'a> RowStream<'a> {
         Ok(self.buffered_rows.pop_front())
     }
 
-    /// Closes the underlying cursor and deallocates statement resources on the server.
+    /// Closes the underlying cursor and, if owned by this stream, releases the statement
+    /// handle on the server.
+    ///
+    /// # Errors
+    /// Returns any I/O or protocol error encountered while closing the cursor/statement.
     pub async fn close(&mut self) -> Result<()> {
         if !self.done {
             self.done = true;
             if let Some(conn) = self.conn.take() {
-                conn.close_statement(self.stmt_id).await?;
+                if self.owns_statement {
+                    conn.close_statement(self.stmt_id).await?;
+                } else {
+                    conn.close_cursor(self.stmt_id).await?;
+                }
             }
         }
         Ok(())

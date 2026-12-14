@@ -3,6 +3,7 @@
 //! Plain 4-byte BE integer (days since epoch). NULL is 0x80000000.
 
 use crate::error::{Error, Result};
+use std::str::FromStr;
 
 pub const DATE_WIRE_SIZE: usize = 4;
 pub const DATE_NULL_ENCODED: u32 = 0x8000_0000;
@@ -10,6 +11,7 @@ pub const DATE_NULL_ENCODED: u32 = 0x8000_0000;
 const FIRST_YEAR: i32 = 1;
 const LAST_YEAR: i32 = 9999;
 const EPOCH_FOLLOWING_YEAR: i32 = 1900;
+const UNIX_EPOCH_YEAR: i32 = 1970;
 const DAYS_PER_YEAR: i32 = 365;
 const MONTHS_PER_YEAR: u32 = 12;
 
@@ -85,6 +87,97 @@ impl Date {
             )));
         }
         Ok(())
+    }
+
+    /// Returns the number of days since the Unix epoch (`1970-01-01`).
+    ///
+    /// # Errors
+    /// - [`Error::NullValue`] if the date is SQL `NULL`.
+    /// - [`Error::OutOfRange`] if the date fields are invalid.
+    pub fn to_epoch_days(&self) -> Result<i64> {
+        if self.is_null {
+            return Err(Error::NullValue);
+        }
+        self.validate()?;
+        let mut ordinal = i64::from(days_before_year(self.year)) + i64::from(self.day) - 1;
+        for m in 1..self.month {
+            ordinal += i64::from(days_in_month(self.year, m));
+        }
+        Ok(ordinal - i64::from(days_before_year(UNIX_EPOCH_YEAR)))
+    }
+
+    /// Constructs a [`Date`] from days since the Unix epoch (`1970-01-01`).
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfRange`] if the resulting date lies outside `0001-01-01..=9999-12-31`.
+    pub fn from_epoch_days(days: i64) -> Result<Self> {
+        let ordinal = days
+            .checked_add(i64::from(days_before_year(UNIX_EPOCH_YEAR)))
+            .ok_or_else(|| Error::OutOfRange("epoch day overflow".into()))?;
+        ordinal_to_date(ordinal)
+    }
+}
+
+fn ordinal_to_date(ordinal: i64) -> Result<Date> {
+    if ordinal < 0 || ordinal >= i64::from(days_before_year(LAST_YEAR + 1)) {
+        return Err(Error::OutOfRange(format!(
+            "Date ordinal {ordinal} outside valid calendar range"
+        )));
+    }
+
+    let mut low = FIRST_YEAR;
+    let mut high = LAST_YEAR;
+    while low < high {
+        let middle = low + (high - low + 1) / 2;
+        if i64::from(days_before_year(middle)) <= ordinal {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+
+    let year = low;
+    let mut day = u32::try_from(ordinal - i64::from(days_before_year(year)))
+        .map_err(|_| Error::OutOfRange("day-of-year conversion failed".into()))?;
+    let mut month = 1u8;
+    while u32::from(month) < MONTHS_PER_YEAR && day >= u32::from(days_in_month(year, month)) {
+        day -= u32::from(days_in_month(year, month));
+        month += 1;
+    }
+
+    let day_u8 = u8::try_from(day + 1)
+        .map_err(|_| Error::OutOfRange("day-of-month conversion failed".into()))?;
+    Ok(Date {
+        year,
+        month,
+        day: day_u8,
+        is_null: false,
+    })
+}
+
+impl FromStr for Date {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+            return Err(Error::InvalidArgument(format!(
+                "Invalid date format '{text}': expected YYYY-MM-DD"
+            )));
+        }
+        let year = text
+            .get(0..4)
+            .and_then(|s| s.parse::<i32>().ok())
+            .ok_or_else(|| Error::InvalidArgument(format!("Invalid year in date '{text}'")))?;
+        let month = text
+            .get(5..7)
+            .and_then(|s| s.parse::<u8>().ok())
+            .ok_or_else(|| Error::InvalidArgument(format!("Invalid month in date '{text}'")))?;
+        let day = text
+            .get(8..10)
+            .and_then(|s| s.parse::<u8>().ok())
+            .ok_or_else(|| Error::InvalidArgument(format!("Invalid day in date '{text}'")))?;
+        Self::new(year, month, day)
     }
 }
 
@@ -250,5 +343,25 @@ mod tests {
             assert_eq!(len, 4);
             assert_eq!(encoded, c.bytes);
         }
+    }
+
+    #[test]
+    fn test_date_from_str_and_epoch_days() {
+        let epoch: Date = "1970-01-01".parse().unwrap();
+        assert_eq!(epoch.to_epoch_days().unwrap(), 0);
+        assert_eq!(Date::from_epoch_days(0).unwrap(), epoch);
+
+        let d: Date = "2026-12-14".parse().unwrap();
+        let days = d.to_epoch_days().unwrap();
+        assert_eq!(Date::from_epoch_days(days).unwrap(), d);
+
+        let pre_epoch: Date = "1969-12-31".parse().unwrap();
+        assert_eq!(pre_epoch.to_epoch_days().unwrap(), -1);
+        assert_eq!(Date::from_epoch_days(-1).unwrap(), pre_epoch);
+
+        assert!("2025-02-29".parse::<Date>().is_err());
+        assert!("2024-02-29".parse::<Date>().is_ok());
+        assert!("bad".parse::<Date>().is_err());
+        assert!(matches!(Date::null().to_epoch_days(), Err(Error::NullValue)));
     }
 }

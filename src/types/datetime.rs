@@ -477,6 +477,299 @@ impl DateTime {
             is_null: true,
         }
     }
+
+    /// Parses a `DateTime` matching the exact [`TemporalRange`] (accepts `'T'` or `' '`
+    /// between day and hour).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] or [`Error::OutOfRange`] if the input does not match
+    /// `range` or contains out-of-range calendar fields.
+    pub fn parse(text: &str, range: TemporalRange) -> Result<Self> {
+        let bytes = text.as_bytes();
+        let mut pos: usize = 0;
+        let first = range.first as u8;
+        let last = range.last as u8;
+        if first == 0 || last == 0 || first > last || last > TemporalField::Fraction as u8 {
+            return Err(Error::InvalidArgument("Invalid temporal range".into()));
+        }
+
+        let mut fields = [0u64; 8];
+        let mut nanosecond: u32 = 0;
+
+        for field_idx in first..=last {
+            if field_idx != first || field_idx == TemporalField::Fraction as u8 {
+                let got = bytes.get(pos).copied();
+                let valid_sep = match field_idx {
+                    2 | 3 => got == Some(b'-'),
+                    4 => got == Some(b' ') || got == Some(b'T'),
+                    5 | 6 => got == Some(b':'),
+                    7 => got == Some(b'.'),
+                    _ => false,
+                };
+                if !valid_sep {
+                    return Err(Error::InvalidArgument(format!(
+                        "Unexpected separator at byte {pos} in datetime '{text}'"
+                    )));
+                }
+                pos += 1;
+            }
+
+            if field_idx == TemporalField::Fraction as u8 {
+                let frac_digits = usize::from(range.fractional_digits);
+                let (val, next_pos) = parse_exact_digits(text, pos, frac_digits)?;
+                let scale = power10(9u32.saturating_sub(u32::from(range.fractional_digits)));
+                let scaled = val
+                    .checked_mul(u64::from(scale))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| Error::OutOfRange("fractional seconds overflow".into()))?;
+                nanosecond = scaled;
+                pos = next_pos;
+            } else {
+                let width = if field_idx == 1 { 4 } else { 2 };
+                let (val, next_pos) = parse_exact_digits(text, pos, width)?;
+                if let Some(slot) = fields.get_mut(usize::from(field_idx)) {
+                    *slot = val;
+                }
+                pos = next_pos;
+            }
+        }
+
+        if pos != bytes.len() {
+            return Err(Error::InvalidArgument(format!(
+                "Trailing characters in datetime '{text}'"
+            )));
+        }
+
+        let wf = WireFields {
+            fields,
+            nanosecond,
+            negative: false,
+            is_null: false,
+        };
+        validate_temporal_fields(&wf, &range, false)?;
+
+        Ok(Self {
+            range,
+            year: i32::try_from(fields[TemporalField::Year as usize])
+                .map_err(|_| Error::OutOfRange("year overflow".into()))?,
+            month: u8::try_from(fields[TemporalField::Month as usize])
+                .map_err(|_| Error::OutOfRange("month overflow".into()))?,
+            day: u8::try_from(fields[TemporalField::Day as usize])
+                .map_err(|_| Error::OutOfRange("day overflow".into()))?,
+            hour: u8::try_from(fields[TemporalField::Hour as usize])
+                .map_err(|_| Error::OutOfRange("hour overflow".into()))?,
+            minute: u8::try_from(fields[TemporalField::Minute as usize])
+                .map_err(|_| Error::OutOfRange("minute overflow".into()))?,
+            second: u8::try_from(fields[TemporalField::Second as usize])
+                .map_err(|_| Error::OutOfRange("second overflow".into()))?,
+            nanosecond,
+            is_null: false,
+        })
+    }
+
+    /// Parses an ISO-8601 timestamp (`YYYY-MM-DD[T| ]HH:MM:SS[.f{1..5}]`), inferring the
+    /// [`TemporalRange`] automatically.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] or [`Error::OutOfRange`] on malformed input.
+    pub fn parse_iso(text: &str) -> Result<Self> {
+        let range = if let Some(dot_pos) = text.find('.') {
+            let frac_len = text.len().saturating_sub(dot_pos + 1);
+            if !(1..=5).contains(&frac_len) {
+                return Err(Error::InvalidArgument(format!(
+                    "ISO datetime fractional precision must be 1..=5 digits in '{text}'"
+                )));
+            }
+            let frac_u8 = u8::try_from(frac_len)
+                .map_err(|_| Error::InvalidArgument("invalid fractional precision".into()))?;
+            TemporalRange {
+                first: TemporalField::Year,
+                last: TemporalField::Fraction,
+                fractional_digits: frac_u8,
+            }
+        } else {
+            TemporalRange {
+                first: TemporalField::Year,
+                last: TemporalField::Second,
+                fractional_digits: 0,
+            }
+        };
+        Self::parse(text, range)
+    }
+
+    /// Formats a complete calendar timestamp (`YEAR` through at least `SECOND`) as ISO-8601
+    /// (`YYYY-MM-DDTHH:MM:SS[.f...]`).
+    ///
+    /// # Errors
+    /// - [`Error::NullValue`] if `self.is_null`.
+    /// - [`Error::InvalidArgument`] if the range does not cover `Year..=Second`.
+    pub fn format_iso(&self) -> Result<String> {
+        if self.is_null {
+            return Err(Error::NullValue);
+        }
+        if self.range.first != TemporalField::Year || self.range.last < TemporalField::Second {
+            return Err(Error::InvalidArgument(
+                "format_iso requires a YEAR..SECOND or YEAR..FRACTION range".into(),
+            ));
+        }
+        Ok(self.to_string())
+    }
+
+    /// Returns whole days since the Unix epoch (`1970-01-01`).
+    ///
+    /// # Errors
+    /// - [`Error::NullValue`] if `self.is_null`.
+    /// - [`Error::InvalidArgument`] if the range does not include `Year..=Day`.
+    pub fn to_epoch_days(&self) -> Result<i64> {
+        if self.is_null {
+            return Err(Error::NullValue);
+        }
+        if self.range.first > TemporalField::Year || self.range.last < TemporalField::Day {
+            return Err(Error::InvalidArgument(
+                "to_epoch_days requires a range covering YEAR..DAY".into(),
+            ));
+        }
+        crate::types::date::Date::new(self.year, self.month, self.day)?.to_epoch_days()
+    }
+
+    /// Returns whole seconds since the Unix epoch (`1970-01-01T00:00:00`).
+    ///
+    /// # Errors
+    /// - [`Error::NullValue`] if `self.is_null`.
+    /// - [`Error::InvalidArgument`] if the range does not cover `Year..=Second`.
+    pub fn to_epoch_sec(&self) -> Result<i64> {
+        if self.is_null {
+            return Err(Error::NullValue);
+        }
+        if self.range.first != TemporalField::Year || self.range.last < TemporalField::Second {
+            return Err(Error::InvalidArgument(
+                "to_epoch_sec requires a range covering YEAR..SECOND".into(),
+            ));
+        }
+        let days = self.to_epoch_days()?;
+        let day_secs = days
+            .checked_mul(86_400)
+            .ok_or_else(|| Error::OutOfRange("epoch seconds overflow".into()))?;
+        let tod_secs = i64::from(self.hour) * 3_600 + i64::from(self.minute) * 60 + i64::from(self.second);
+        day_secs
+            .checked_add(tod_secs)
+            .ok_or_else(|| Error::OutOfRange("epoch seconds overflow".into()))
+    }
+
+    /// Returns milliseconds since the Unix epoch (`1970-01-01T00:00:00.000`).
+    ///
+    /// # Errors
+    /// - [`Error::NullValue`] if `self.is_null`.
+    /// - [`Error::InvalidArgument`] if the range does not cover `Year..=Second`.
+    pub fn to_epoch_ms(&self) -> Result<i64> {
+        let secs = self.to_epoch_sec()?;
+        let base_ms = secs
+            .checked_mul(1_000)
+            .ok_or_else(|| Error::OutOfRange("epoch milliseconds overflow".into()))?;
+        let sub_ms = i64::from(self.nanosecond / 1_000_000);
+        base_ms
+            .checked_add(sub_ms)
+            .ok_or_else(|| Error::OutOfRange("epoch milliseconds overflow".into()))
+    }
+
+    /// Constructs a `YEAR TO SECOND` [`DateTime`] from Unix epoch seconds.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfRange`] if outside `0001-01-01..=9999-12-31`.
+    pub fn from_epoch_sec(sec: i64) -> Result<Self> {
+        let days = sec.div_euclid(86_400);
+        let rem = sec.rem_euclid(86_400);
+        let date = crate::types::date::Date::from_epoch_days(days)?;
+        let hour = u8::try_from(rem / 3_600)
+            .map_err(|_| Error::OutOfRange("hour conversion failed".into()))?;
+        let minute = u8::try_from((rem % 3_600) / 60)
+            .map_err(|_| Error::OutOfRange("minute conversion failed".into()))?;
+        let second = u8::try_from(rem % 60)
+            .map_err(|_| Error::OutOfRange("second conversion failed".into()))?;
+        Ok(Self {
+            range: TemporalRange {
+                first: TemporalField::Year,
+                last: TemporalField::Second,
+                fractional_digits: 0,
+            },
+            year: date.year,
+            month: date.month,
+            day: date.day,
+            hour,
+            minute,
+            second,
+            nanosecond: 0,
+            is_null: false,
+        })
+    }
+
+    /// Constructs a `YEAR TO FRACTION(3)` [`DateTime`] from Unix epoch milliseconds.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfRange`] if outside `0001-01-01..=9999-12-31`.
+    pub fn from_epoch_ms(ms: i64) -> Result<Self> {
+        let secs = ms.div_euclid(1_000);
+        let rem_ms = u32::try_from(ms.rem_euclid(1_000))
+            .map_err(|_| Error::OutOfRange("millisecond remainder overflow".into()))?;
+        let mut dt = Self::from_epoch_sec(secs)?;
+        dt.range = TemporalRange {
+            first: TemporalField::Year,
+            last: TemporalField::Fraction,
+            fractional_digits: 3,
+        };
+        dt.nanosecond = rem_ms * 1_000_000;
+        Ok(dt)
+    }
+}
+
+impl std::str::FromStr for DateTime {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_iso(s)
+    }
+}
+
+fn parse_exact_digits(text: &str, start: usize, width: usize) -> Result<(u64, usize)> {
+    let end = start
+        .checked_add(width)
+        .ok_or_else(|| Error::InvalidArgument("temporal field length overflow".into()))?;
+    let slice = text.get(start..end).ok_or_else(|| {
+        Error::InvalidArgument(format!("Truncated temporal field in '{text}'"))
+    })?;
+    if !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidArgument(format!(
+            "Non-digit character in temporal field '{slice}'"
+        )));
+    }
+    let val = slice.parse::<u64>().map_err(|_| {
+        Error::InvalidArgument(format!("Invalid numeric temporal field '{slice}'"))
+    })?;
+    Ok((val, end))
+}
+
+fn parse_leading_digits(text: &str, start: usize) -> Result<(u64, usize)> {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while let Some(&b) = bytes.get(end) {
+        if b.is_ascii_digit() {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if end == start {
+        return Err(Error::InvalidArgument(format!(
+            "Expected digits at byte {start} in '{text}'"
+        )));
+    }
+    let slice = text.get(start..end).ok_or_else(|| {
+        Error::InvalidArgument(format!("Invalid slice in temporal '{text}'"))
+    })?;
+    let val = slice
+        .parse::<u64>()
+        .map_err(|_| Error::OutOfRange(format!("Interval field '{slice}' overflows u64")))?;
+    Ok((val, end))
 }
 
 pub fn datetime_decode_wire(bytes: &[u8], qualifier: u16) -> Result<DateTime> {
@@ -536,6 +829,122 @@ pub struct Interval {
     pub nanosecond: u32,
     pub negative: bool,
     pub is_null: bool,
+}
+
+impl Interval {
+    /// Creates a SQL `NULL` [`Interval`] with the given [`TemporalRange`].
+    pub fn null(range: TemporalRange) -> Self {
+        Self {
+            range,
+            years: 0,
+            months: 0,
+            days: 0,
+            hours: 0,
+            minutes: 0,
+            seconds: 0,
+            nanosecond: 0,
+            negative: false,
+            is_null: true,
+        }
+    }
+
+    /// Parses an [`Interval`] formatted for `range` (with optional leading `+`/`-`).
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] or [`Error::OutOfRange`] on malformed input.
+    pub fn parse(text: &str, range: TemporalRange) -> Result<Self> {
+        let bytes = text.as_bytes();
+        let mut pos: usize = 0;
+        let mut negative = false;
+        if let Some(&sign) = bytes.get(pos) {
+            if sign == b'-' {
+                negative = true;
+                pos += 1;
+            } else if sign == b'+' {
+                pos += 1;
+            }
+        }
+
+        let first = range.first as u8;
+        let last = range.last as u8;
+        if first == 0 || last == 0 || first > last || last > TemporalField::Fraction as u8 {
+            return Err(Error::InvalidArgument("Invalid interval range".into()));
+        }
+
+        let mut fields = [0u64; 8];
+        let mut nanosecond: u32 = 0;
+
+        for field_idx in first..=last {
+            if field_idx != first || field_idx == TemporalField::Fraction as u8 {
+                let got = bytes.get(pos).copied();
+                let valid_sep = match field_idx {
+                    2 => got == Some(b'-'),
+                    4 => got == Some(b' '),
+                    5 | 6 => got == Some(b':'),
+                    7 => got == Some(b'.'),
+                    _ => false,
+                };
+                if !valid_sep {
+                    return Err(Error::InvalidArgument(format!(
+                        "Unexpected separator at byte {pos} in interval '{text}'"
+                    )));
+                }
+                pos += 1;
+            }
+
+            if field_idx == TemporalField::Fraction as u8 {
+                let frac_digits = usize::from(range.fractional_digits);
+                let (val, next_pos) = parse_exact_digits(text, pos, frac_digits)?;
+                let scale = power10(9u32.saturating_sub(u32::from(range.fractional_digits)));
+                let scaled = val
+                    .checked_mul(u64::from(scale))
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| Error::OutOfRange("interval fraction overflow".into()))?;
+                nanosecond = scaled;
+                pos = next_pos;
+            } else if field_idx == first {
+                let (val, next_pos) = parse_leading_digits(text, pos)?;
+                if let Some(slot) = fields.get_mut(usize::from(field_idx)) {
+                    *slot = val;
+                }
+                pos = next_pos;
+            } else {
+                let (val, next_pos) = parse_exact_digits(text, pos, 2)?;
+                if let Some(slot) = fields.get_mut(usize::from(field_idx)) {
+                    *slot = val;
+                }
+                pos = next_pos;
+            }
+        }
+
+        if pos != bytes.len() {
+            return Err(Error::InvalidArgument(format!(
+                "Trailing characters in interval '{text}'"
+            )));
+        }
+
+        let is_zero = fields.iter().all(|&v| v == 0) && nanosecond == 0;
+        let wf = WireFields {
+            fields,
+            nanosecond,
+            negative: negative && !is_zero,
+            is_null: false,
+        };
+        validate_temporal_fields(&wf, &range, true)?;
+
+        Ok(Self {
+            range,
+            years: fields[TemporalField::Year as usize],
+            months: fields[TemporalField::Month as usize],
+            days: fields[TemporalField::Day as usize],
+            hours: fields[TemporalField::Hour as usize],
+            minutes: fields[TemporalField::Minute as usize],
+            seconds: fields[TemporalField::Second as usize],
+            nanosecond,
+            negative: wf.negative,
+            is_null: false,
+        })
+    }
 }
 
 pub fn interval_decode_wire(bytes: &[u8], qualifier: u16) -> Result<Interval> {
@@ -770,5 +1179,44 @@ mod tests {
         let len = interval_encode_wire(&itv, DAY_INTERVAL, &mut encoded).unwrap();
         assert_eq!(len, 9);
         assert_eq!(encoded, raw);
+    }
+
+    #[test]
+    fn test_datetime_parse_iso_and_epoch_roundtrip() {
+        let dt: DateTime = "2026-12-14T23:15:30.125".parse().unwrap();
+        assert_eq!(dt.format_iso().unwrap(), "2026-12-14T23:15:30.125");
+        let ms = dt.to_epoch_ms().unwrap();
+        assert_eq!(DateTime::from_epoch_ms(ms).unwrap(), dt);
+
+        let dt_space = DateTime::parse_iso("1970-01-01 00:00:00").unwrap();
+        assert_eq!(dt_space.to_epoch_sec().unwrap(), 0);
+        assert_eq!(DateTime::from_epoch_sec(0).unwrap(), dt_space);
+
+        let pre_epoch = DateTime::from_epoch_sec(-1).unwrap();
+        assert_eq!(pre_epoch.format_iso().unwrap(), "1969-12-31T23:59:59");
+        assert_eq!(pre_epoch.to_epoch_sec().unwrap(), -1);
+
+        assert!("2026-13-01T00:00:00".parse::<DateTime>().is_err());
+        assert!("2026-01-01T00:00:00.123456".parse::<DateTime>().is_err());
+    }
+
+    #[test]
+    fn test_interval_parse_and_null() {
+        let range = TemporalRange {
+            first: TemporalField::Day,
+            last: TemporalField::Fraction,
+            fractional_digits: 3,
+        };
+        let iv = Interval::parse("-3 04:05:06.789", range).unwrap();
+        assert!(iv.negative);
+        assert_eq!(iv.days, 3);
+        assert_eq!(iv.hours, 4);
+        assert_eq!(iv.minutes, 5);
+        assert_eq!(iv.seconds, 6);
+        assert_eq!(iv.nanosecond, 789_000_000);
+        assert!(!iv.is_null);
+
+        let null_iv = Interval::null(range);
+        assert!(null_iv.is_null);
     }
 }

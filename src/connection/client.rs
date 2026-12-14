@@ -1428,6 +1428,70 @@ impl Connection {
         Ok(crate::result::RowStream::new(self, stmt_id, columns))
     }
 
+    /// Binds `params` to a prepared query statement, opens a forward-only cursor, and returns
+    /// a [`crate::result::RowStream`] for incremental row fetching.
+    ///
+    /// Unlike [`query_stream`](Self::query_stream), closing or exhausting the returned stream
+    /// only closes the cursor (`SQ_CLOSE`) and keeps `stmt` prepared for reuse.
+    ///
+    /// # Errors
+    /// Returns any error from parameter binding, cursor opening, or server communication.
+    pub async fn query_stmt_stream<'a>(
+        &'a mut self,
+        stmt: &PreparedStatement,
+        params: &[crate::statement::ParameterValue],
+    ) -> Result<crate::result::RowStream<'a>> {
+        self.ensure_not_discarded()?;
+        let stmt_id = stmt.id();
+        let columns = stmt.columns_unchecked().to_vec();
+
+        if !params.is_empty() {
+            let param_count = u16::try_from(params.len()).map_err(|_| {
+                Error::OutOfRange("parameter count exceeds u16 wire limit".into())
+            })?;
+            let mut bind_pkt = BytesMut::with_capacity(32 + params.len().saturating_mul(16));
+            bind_pkt.put_u16(Opcode::Id as u16);
+            bind_pkt.put_u16(stmt_id);
+            bind_pkt.put_u16(Opcode::Bind as u16);
+            bind_pkt.put_u16(param_count);
+            for (i, p) in params.iter().enumerate() {
+                p.encode_bind_entry(
+                    &mut bind_pkt,
+                    Some(&self.params.db_locale),
+                    stmt.param_server_type(i),
+                )?;
+            }
+            bind_pkt.put_u16(Opcode::Eot as u16);
+            self.stream.write_all(&bind_pkt).await?;
+            self.stream.flush().await?;
+            self.send_legacy_lob_stream(stmt, params).await?;
+        }
+
+        let curname = b"_ifxc000000000000";
+        let cur_len = u16::try_from(curname.len())
+            .map_err(|_| Error::OutOfRange("cursor name exceeds u16 wire limit".into()))?;
+        let mut open_pkt = BytesMut::with_capacity(32);
+        open_pkt.put_u16(Opcode::Id as u16);
+        open_pkt.put_u16(stmt_id);
+        open_pkt.put_u16(Opcode::Curname as u16);
+        open_pkt.put_u16(cur_len);
+        open_pkt.put_slice(curname);
+        if curname.len() % 2 != 0 {
+            open_pkt.put_u8(0);
+        }
+        open_pkt.put_u16(Opcode::Open as u16);
+        open_pkt.put_u16(Opcode::Eot as u16);
+
+        self.stream.write_all(&open_pkt).await?;
+        self.stream.flush().await?;
+
+        let _ = self.dispatch_turn(TurnResult::default()).await?;
+
+        Ok(crate::result::RowStream::with_ownership(
+            self, stmt_id, columns, false,
+        ))
+    }
+
     /// Fetches a batch of rows from an open cursor.
     pub(crate) async fn fetch_turn(&mut self, stmt_id: u16, columns: &[crate::result::ColumnInfo]) -> Result<TurnResult> {
         let fetch_bufsize = self.effective_fetch_buf_size();
@@ -1578,6 +1642,22 @@ impl Connection {
 
         self.open_cursor(stmt_id, true).await?;
         Ok(crate::result::ScrollCursor::new(self, stmt_id, columns))
+    }
+
+    /// Closes an open cursor (`SQ_CLOSE`) without releasing the prepared statement handle.
+    ///
+    /// # Errors
+    /// Returns any I/O error from writing or flushing the close packet.
+    pub async fn close_cursor(&mut self, stmt_id: u16) -> Result<()> {
+        let mut pkt = BytesMut::with_capacity(8);
+        pkt.put_u16(Opcode::Id as u16);
+        pkt.put_u16(stmt_id);
+        pkt.put_u16(Opcode::Close as u16);
+        pkt.put_u16(Opcode::Eot as u16);
+
+        self.stream.write_all(&pkt).await?;
+        self.stream.flush().await?;
+        Ok(())
     }
 
     /// Closes and releases a statement on the server.

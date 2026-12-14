@@ -2,6 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::types::base100::radix_complement;
+use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
@@ -160,6 +161,255 @@ impl Decimal {
             0
         } else {
             ((self.limbs[limb_idx] / POWERS_OF_TEN[power_idx]) % 10) as u8
+        }
+    }
+
+    /// Returns `true` if this value is non-null and numerically equal to zero.
+    pub fn is_zero(&self) -> bool {
+        !self.is_null && Self::is_limbs_zero(&self.limbs)
+    }
+
+    /// Compares two non-null [`Decimal`] values by exact numerical value, regardless of scale.
+    ///
+    /// # Errors
+    /// Returns [`Error::NullValue`] if either operand is SQL `NULL`.
+    pub fn compare(&self, other: &Self) -> Result<Ordering> {
+        if self.is_null || other.is_null {
+            return Err(Error::NullValue);
+        }
+
+        let self_zero = Self::is_limbs_zero(&self.limbs);
+        let other_zero = Self::is_limbs_zero(&other.limbs);
+        if self_zero && other_zero {
+            return Ok(Ordering::Equal);
+        }
+        if self_zero {
+            return Ok(if other.negative {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            });
+        }
+        if other_zero {
+            return Ok(if self.negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+        if self.negative != other.negative {
+            return Ok(if self.negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+
+        let mag_ord = Self::compare_magnitude(self, other);
+        Ok(if self.negative {
+            mag_ord.reverse()
+        } else {
+            mag_ord
+        })
+    }
+
+    fn compare_magnitude(a: &Self, b: &Self) -> Ordering {
+        // Most-significant digit's power of ten: (digits - 1) - scale.
+        let a_digits = i128::try_from(a.digits()).unwrap_or(i128::MAX);
+        let b_digits = i128::try_from(b.digits()).unwrap_or(i128::MAX);
+        let a_top = a_digits - 1 - i128::from(a.scale);
+        let b_top = b_digits - 1 - i128::from(b.scale);
+        if a_top != b_top {
+            return a_top.cmp(&b_top);
+        }
+
+        // Compare from the shared top decimal place down to the lowest non-zero place.
+        let a_low = -i128::from(a.scale);
+        let b_low = -i128::from(b.scale);
+        let lowest = a_low.min(b_low);
+        let mut place = a_top;
+        while place >= lowest {
+            let da = Self::digit_at_place(a, place);
+            let db = Self::digit_at_place(b, place);
+            if da != db {
+                return da.cmp(&db);
+            }
+            if place == lowest {
+                break;
+            }
+            place -= 1;
+        }
+        Ordering::Equal
+    }
+
+    fn digit_at_place(dec: &Self, place: i128) -> u8 {
+        let pos = place + i128::from(dec.scale);
+        if pos < 0 {
+            return 0;
+        }
+        match usize::try_from(pos) {
+            Ok(idx) => dec.digit_at(idx),
+            Err(_) => 0,
+        }
+    }
+
+    /// Returns a copy of this [`Decimal`] rescaled to `target_scale` without rounding.
+    ///
+    /// # Errors
+    /// - [`Error::Inexact`] if reducing the scale would discard non-zero fractional digits.
+    /// - [`Error::OutOfRange`] if increasing the scale would exceed [`DECIMAL_MAX_DIGITS`].
+    pub fn rescale_exact(&self, target_scale: i32) -> Result<Self> {
+        if self.is_null {
+            return Ok(Self::null());
+        }
+        if Self::is_limbs_zero(&self.limbs) {
+            return Ok(Self::zero(target_scale));
+        }
+
+        let delta = i64::from(target_scale) - i64::from(self.scale);
+        if delta == 0 {
+            return Ok(self.clone());
+        }
+
+        if delta > 0 {
+            let shift = usize::try_from(delta).map_err(|_| {
+                Error::OutOfRange("target decimal scale shift exceeds platform range".into())
+            })?;
+            let new_digits = self.digits().checked_add(shift).ok_or_else(|| {
+                Error::OutOfRange("rescaled decimal digit count overflow".into())
+            })?;
+            if new_digits > DECIMAL_MAX_DIGITS {
+                return Err(Error::OutOfRange(format!(
+                    "rescaled decimal has {new_digits} digits, exceeds maximum of {DECIMAL_MAX_DIGITS}"
+                )));
+            }
+            let limbs = Self::shift_limbs_left(&self.limbs, shift);
+            let mut out = Self {
+                limbs,
+                scale: target_scale,
+                negative: self.negative,
+                is_null: false,
+            };
+            out.trim();
+            Ok(out)
+        } else {
+            let drop_digits = usize::try_from(delta.unsigned_abs()).map_err(|_| {
+                Error::OutOfRange("target decimal scale shift exceeds platform range".into())
+            })?;
+            if self.trailing_zeros() < drop_digits {
+                return Err(Error::Inexact(
+                    "rescaling decimal would discard non-zero fractional digits".into(),
+                ));
+            }
+            let limbs = Self::shift_limbs_right(&self.limbs, drop_digits);
+            let mut out = Self {
+                limbs,
+                scale: target_scale,
+                negative: self.negative,
+                is_null: false,
+            };
+            out.trim();
+            Ok(out)
+        }
+    }
+
+    fn shift_limbs_left(limbs: &[u32], shift: usize) -> Vec<u32> {
+        let whole_limbs = shift / DECIMAL_LIMB_DIGITS;
+        let rem_digits = shift % DECIMAL_LIMB_DIGITS;
+        let mut out = vec![0u32; whole_limbs];
+        if rem_digits == 0 {
+            out.extend_from_slice(limbs);
+            return out;
+        }
+
+        let mul = u64::from(POWERS_OF_TEN[rem_digits]);
+        let base = u64::from(DECIMAL_LIMB_BASE);
+        let mut carry: u64 = 0;
+        for &limb in limbs {
+            let prod = u64::from(limb) * mul + carry;
+            let low = u32::try_from(prod % base).unwrap_or(0);
+            carry = prod / base;
+            out.push(low);
+        }
+        if carry > 0 {
+            if let Ok(top) = u32::try_from(carry) {
+                out.push(top);
+            }
+        }
+        out
+    }
+
+    fn shift_limbs_right(limbs: &[u32], shift: usize) -> Vec<u32> {
+        let whole_limbs = shift / DECIMAL_LIMB_DIGITS;
+        let rem_digits = shift % DECIMAL_LIMB_DIGITS;
+        if whole_limbs >= limbs.len() {
+            return Vec::new();
+        }
+        let slice = &limbs[whole_limbs..];
+        if rem_digits == 0 {
+            return slice.to_vec();
+        }
+
+        let div = u64::from(POWERS_OF_TEN[rem_digits]);
+        let mul_carry = u64::from(POWERS_OF_TEN[DECIMAL_LIMB_DIGITS - rem_digits]);
+        let mut out = vec![0u32; slice.len()];
+        let mut carry: u64 = 0;
+        for idx in (0..slice.len()).rev() {
+            let val = u64::from(slice[idx]);
+            let q = val / div + carry * mul_carry;
+            carry = val % div;
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = u32::try_from(q).unwrap_or(0);
+            }
+        }
+        out
+    }
+
+    /// Converts this [`Decimal`] to an exact `i64`.
+    ///
+    /// # Errors
+    /// - [`Error::NullValue`] if the value is SQL `NULL`.
+    /// - [`Error::Inexact`] if the value has a non-zero fractional part.
+    /// - [`Error::OutOfRange`] if the value does not fit in `i64::MIN..=i64::MAX`.
+    pub fn to_i64(&self) -> Result<i64> {
+        if self.is_null {
+            return Err(Error::NullValue);
+        }
+        let integral = self.rescale_exact(0)?;
+        if Self::is_limbs_zero(&integral.limbs) {
+            return Ok(0);
+        }
+        if integral.limbs.len() > 3 {
+            return Err(Error::OutOfRange(
+                "decimal value exceeds i64 range".into(),
+            ));
+        }
+
+        let mut mag: u128 = 0;
+        let base = u128::from(DECIMAL_LIMB_BASE);
+        for &limb in integral.limbs.iter().rev() {
+            mag = mag
+                .checked_mul(base)
+                .and_then(|v| v.checked_add(u128::from(limb)))
+                .ok_or_else(|| Error::OutOfRange("decimal value exceeds i64 range".into()))?;
+        }
+
+        if integral.negative {
+            let min_mag = u128::from(i64::MAX.unsigned_abs()) + 1;
+            if mag > min_mag {
+                return Err(Error::OutOfRange(
+                    "decimal value is below i64::MIN".into(),
+                ));
+            }
+            if mag == min_mag {
+                return Ok(i64::MIN);
+            }
+            let pos = i64::try_from(mag)
+                .map_err(|_| Error::OutOfRange("decimal value is below i64::MIN".into()))?;
+            Ok(-pos)
+        } else {
+            i64::try_from(mag)
+                .map_err(|_| Error::OutOfRange("decimal value exceeds i64::MAX".into()))
         }
     }
 }
@@ -620,5 +870,54 @@ mod tests {
             }
         }
         assert_eq!(accepted, 592);
+    }
+
+    #[test]
+    fn test_decimal_compare_rescale_and_to_i64() {
+        let a: Decimal = "12.50".parse().unwrap();
+        let b: Decimal = "12.5000".parse().unwrap();
+        let c: Decimal = "-12.5".parse().unwrap();
+        assert_eq!(a.compare(&b).unwrap(), Ordering::Equal);
+        assert_eq!(c.compare(&a).unwrap(), Ordering::Less);
+        assert_eq!(a.compare(&c).unwrap(), Ordering::Greater);
+        assert!(matches!(a.compare(&Decimal::null()), Err(Error::NullValue)));
+
+        // Exact rescaling
+        let up = a.rescale_exact(4).unwrap();
+        assert_eq!(up.to_string(), "12.5000");
+        let down = up.rescale_exact(1).unwrap();
+        assert_eq!(down.to_string(), "12.5");
+        assert!(matches!(down.rescale_exact(0), Err(Error::Inexact(_))));
+
+        // Multi-limb shift (> 9 digits)
+        let big = Decimal::from_i64(123_456_789_012, 0);
+        let shifted_up = big.rescale_exact(11).unwrap();
+        let shifted_back = shifted_up.rescale_exact(0).unwrap();
+        assert_eq!(shifted_back.to_i64().unwrap(), 123_456_789_012);
+
+        // Exact i64 conversions and boundaries
+        let int_dec: Decimal = "42.000".parse().unwrap();
+        assert_eq!(int_dec.to_i64().unwrap(), 42);
+        assert!(matches!(
+            "42.001".parse::<Decimal>().unwrap().to_i64(),
+            Err(Error::Inexact(_))
+        ));
+        assert_eq!(
+            i64::MAX.to_string().parse::<Decimal>().unwrap().to_i64().unwrap(),
+            i64::MAX
+        );
+        assert_eq!(
+            i64::MIN.to_string().parse::<Decimal>().unwrap().to_i64().unwrap(),
+            i64::MIN
+        );
+        assert!(matches!(
+            "9223372036854775808".parse::<Decimal>().unwrap().to_i64(),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(matches!(
+            "-9223372036854775809".parse::<Decimal>().unwrap().to_i64(),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(matches!(Decimal::null().to_i64(), Err(Error::NullValue)));
     }
 }

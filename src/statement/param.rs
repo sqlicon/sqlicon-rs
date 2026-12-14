@@ -17,6 +17,10 @@ use bytes::{BufMut, BytesMut};
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParameterValue {
     Null,
+    /// Typed SQL `NULL` carrying an explicit wire [`ColumnType`] (mirrors `libsqli`'s
+    /// `sqli_bind_null_int`, `sqli_bind_null_int64`, `sqli_bind_null_double`).
+    NullTyped(ColumnType),
+    Bool(bool),
     Int(i32),
     BigInt(i64),
     Float(f64),
@@ -28,6 +32,29 @@ pub enum ParameterValue {
     Interval(Interval, u16), // value, qualifier
     /// Smart Large Object (BLOB / CLOB) locator parameter.
     Sblob(SblobType, Vec<u8>),
+}
+
+impl ParameterValue {
+    /// Returns a typed SQL `NULL` for an `INTEGER` parameter (`sqli_bind_null_int`).
+    pub const fn null_int() -> Self {
+        Self::NullTyped(ColumnType::Int)
+    }
+
+    /// Returns a typed SQL `NULL` for a `BIGINT` parameter (`sqli_bind_null_int64`).
+    pub const fn null_bigint() -> Self {
+        Self::NullTyped(ColumnType::BigInt)
+    }
+
+    /// Returns a typed SQL `NULL` for a `FLOAT` parameter (`sqli_bind_null_double`).
+    pub const fn null_float() -> Self {
+        Self::NullTyped(ColumnType::Float)
+    }
+}
+
+impl From<bool> for ParameterValue {
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
 }
 
 impl From<i16> for ParameterValue {
@@ -109,6 +136,8 @@ impl ParameterValue {
     pub fn wire_type(&self) -> u8 {
         match self {
             Self::Null => 0,
+            Self::NullTyped(ct) => *ct as u8,
+            Self::Bool(_) => 13,   // Encoded as VARCHAR "t"/"f", matching libsqli sqli_bind_bool
             Self::Int(_) => 2,     // SQLI_TYPE_INT
             Self::BigInt(_) => 52, // SQLI_TYPE_BIGINT
             Self::Float(_) => 3,   // SQLI_TYPE_FLOAT
@@ -192,7 +221,7 @@ impl ParameterValue {
         buf.put_u16(server_type.expect("is_legacy_lob_override guarantees Some") as u16);
 
         match self {
-            Self::Null => {
+            Self::Null | Self::NullTyped(_) => {
                 buf.put_u16(0xFFFF); // null_indicator = -1
                 buf.put_u16(0); // encoded_length = 0
             }
@@ -238,6 +267,20 @@ impl ParameterValue {
                 buf.put_u16(0); // type 0
                 buf.put_u16(0xFFFF); // null indicator = -1
                 buf.put_u16(0); // encoded_length = 0
+            }
+            Self::NullTyped(col_type) => {
+                buf.put_u16(*col_type as u16);
+                buf.put_u16(0xFFFF); // null indicator = -1
+                buf.put_u16(0); // encoded_length = 0
+            }
+            Self::Bool(v) => {
+                // Informix accepts "t"/"f" bound as VARCHAR for BOOLEAN columns (matches libsqli).
+                buf.put_u16(13); // type VARCHAR
+                buf.put_u16(0); // null indicator = 0
+                buf.put_u16(1); // encoded_length = 1
+                buf.put_u16(1); // length prefix = 1
+                buf.put_u8(if *v { b't' } else { b'f' });
+                buf.put_u8(0); // even-byte padding (2 + 1 = 3 -> pad 1)
             }
             Self::Int(v) => {
                 buf.put_u16(2); // type INT
@@ -546,6 +589,29 @@ mod legacy_lob_bind_tests {
             Err(Error::OutOfRange(_))
         ));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn bool_and_typed_null_encode_matching_libsqli() {
+        let mut buf = BytesMut::new();
+        ParameterValue::from(true).encode_into(&mut buf).unwrap();
+        assert_eq!(&buf[..], &[0, 13, 0, 0, 0, 1, 0, 1, b't', 0]);
+
+        buf.clear();
+        ParameterValue::from(false).encode_into(&mut buf).unwrap();
+        assert_eq!(&buf[..], &[0, 13, 0, 0, 0, 1, 0, 1, b'f', 0]);
+
+        buf.clear();
+        ParameterValue::null_int().encode_into(&mut buf).unwrap();
+        assert_eq!(&buf[..], &[0, 2, 0xFF, 0xFF, 0, 0]);
+
+        buf.clear();
+        ParameterValue::null_bigint().encode_into(&mut buf).unwrap();
+        assert_eq!(&buf[..], &[0, 52, 0xFF, 0xFF, 0, 0]);
+
+        buf.clear();
+        ParameterValue::null_float().encode_into(&mut buf).unwrap();
+        assert_eq!(&buf[..], &[0, 3, 0xFF, 0xFF, 0, 0]);
     }
 }
 

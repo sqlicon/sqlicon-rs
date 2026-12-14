@@ -136,6 +136,14 @@ impl Row {
         self.columns.get(index)
     }
 
+    /// Returns the 0-based index of the first column whose name matches `name`
+    /// (ASCII case-insensitive, matching Informix identifier semantics).
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
     /// Locates the raw slice of a column in the row's tuple buffer.
     pub fn get_raw_column(&self, index: usize) -> Result<Option<&[u8]>> {
         let col = self.columns.get(index).ok_or_else(|| {
@@ -416,120 +424,287 @@ impl Row {
         Ok(Some(decoded.trim_end().to_string()))
     }
 
+    fn column_checked(&self, index: usize) -> Result<&ColumnInfo> {
+        self.columns.get(index).ok_or_else(|| {
+            Error::OutOfRange(format!(
+                "Column index {index} out of range (count: {})",
+                self.columns.len()
+            ))
+        })
+    }
+
+    fn decode_int8_slice(raw: &[u8]) -> Result<i64> {
+        let bytes: [u8; 10] = raw.try_into().map_err(|_| {
+            Error::Protocol(format!(
+                "Invalid INT8 wire length: expected 10, got {}",
+                raw.len()
+            ))
+        })?;
+        let sign = i16::from_be_bytes([bytes[0], bytes[1]]);
+        if sign == 0 {
+            return Ok(0);
+        }
+        let lo = u64::from(u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]));
+        let hi = u64::from(u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]));
+        let mag = (hi << 32) | lo;
+        if sign < 0 {
+            let min_mag = i64::MAX.unsigned_abs() + 1;
+            if mag > min_mag {
+                return Err(Error::OutOfRange("INT8 value below i64::MIN".into()));
+            }
+            if mag == min_mag {
+                return Ok(i64::MIN);
+            }
+            let pos = i64::try_from(mag)
+                .map_err(|_| Error::OutOfRange("INT8 value below i64::MIN".into()))?;
+            Ok(-pos)
+        } else {
+            i64::try_from(mag).map_err(|_| Error::OutOfRange("INT8 value exceeds i64::MAX".into()))
+        }
+    }
+
+    /// Reads an integer-compatible column (`SMALLINT`, `INTEGER`, `SERIAL`, `BIGINT`,
+    /// `BIGSERIAL`, `INT8`, `SERIAL8`, or integral `DECIMAL`/`MONEY`) as `i16`.
+    ///
+    /// # Errors
+    /// - [`Error::TypeMismatch`] if the column is not an integer or decimal type.
+    /// - [`Error::Inexact`] if a `DECIMAL`/`MONEY` column has a non-zero fractional part.
+    /// - [`Error::OutOfRange`] if the value does not fit in `i16`.
     pub fn get_i16(&self, index: usize) -> Result<Option<i16>> {
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        if raw.len() != 2 {
-            return Err(Error::TypeMismatch { expected: "i16", found: "non-2-byte" });
-        }
-        Ok(Some(i16::from_be_bytes([raw[0], raw[1]])))
-    }
-
-    pub fn get_i32(&self, index: usize) -> Result<Option<i32>> {
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        if raw.len() != 4 {
-            return Err(Error::TypeMismatch { expected: "i32", found: "non-4-byte" });
-        }
-        Ok(Some(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
-    }
-
-    pub fn get_i64(&self, index: usize) -> Result<Option<i64>> {
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        if raw.len() == 8 {
-            Ok(Some(i64::from_be_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ])))
-        } else if raw.len() == 4 {
-            Ok(Some(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as i64))
-        } else if raw.len() == 10 {
-            // Informix INT8 / SERIAL8: [sign: 2 bytes BE][lo32: 4 bytes BE][hi32: 4 bytes BE]
-            let sign = i16::from_be_bytes([raw[0], raw[1]]);
-            if sign == 0 {
-                return Ok(Some(0));
-            }
-            let lo = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]) as u64;
-            let hi = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]) as u64;
-            let mag = (hi << 32) | lo;
-            if sign < 0 {
-                if mag >= (i64::MAX as u64 + 1) {
-                    Ok(Some(i64::MIN))
-                } else {
-                    Ok(Some(-(mag as i64)))
-                }
-            } else {
-                Ok(Some(if mag > i64::MAX as u64 { i64::MAX } else { mag as i64 }))
-            }
-        } else {
-            Err(Error::TypeMismatch { expected: "i64", found: "unexpected length" })
-        }
-    }
-
-    pub fn get_f64(&self, index: usize) -> Result<Option<f64>> {
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        if raw.len() == 8 {
-            Ok(Some(f64::from_be_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ])))
-        } else if raw.len() == 4 {
-            let f = f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            Ok(Some(f as f64))
-        } else {
-            Err(Error::TypeMismatch { expected: "f64", found: "unexpected float length" })
-        }
-    }
-
-    pub fn get_f32(&self, index: usize) -> Result<Option<f32>> {
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        if raw.len() == 4 {
-            Ok(Some(f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
-        } else if raw.len() == 8 {
-            let d = f64::from_be_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ]);
-            Ok(Some(d as f32))
-        } else {
-            Err(Error::TypeMismatch { expected: "f32", found: "unexpected float length" })
-        }
-    }
-
-    pub fn get_bool(&self, index: usize) -> Result<Option<bool>> {
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        if raw.is_empty() {
+        let Some(v) = self.get_i64(index)? else {
             return Ok(None);
+        };
+        i16::try_from(v)
+            .map(Some)
+            .map_err(|_| Error::OutOfRange(format!("Column {index} value {v} outside i16 range")))
+    }
+
+    /// Reads an integer-compatible column (`SMALLINT`, `INTEGER`, `SERIAL`, `BIGINT`,
+    /// `BIGSERIAL`, `INT8`, `SERIAL8`, or integral `DECIMAL`/`MONEY`) as `i32`.
+    ///
+    /// # Errors
+    /// - [`Error::TypeMismatch`] if the column is not an integer or decimal type.
+    /// - [`Error::Inexact`] if a `DECIMAL`/`MONEY` column has a non-zero fractional part.
+    /// - [`Error::OutOfRange`] if the value does not fit in `i32`.
+    pub fn get_i32(&self, index: usize) -> Result<Option<i32>> {
+        let Some(v) = self.get_i64(index)? else {
+            return Ok(None);
+        };
+        i32::try_from(v)
+            .map(Some)
+            .map_err(|_| Error::OutOfRange(format!("Column {index} value {v} outside i32 range")))
+    }
+
+    /// Reads an integer-compatible column (`SMALLINT`, `INTEGER`, `SERIAL`, `BIGINT`,
+    /// `BIGSERIAL`, `INT8`, `SERIAL8`, or integral `DECIMAL`/`MONEY`) as `i64`.
+    ///
+    /// # Errors
+    /// - [`Error::TypeMismatch`] if the column is not an integer or decimal type.
+    /// - [`Error::Inexact`] if a `DECIMAL`/`MONEY` column has a non-zero fractional part.
+    /// - [`Error::OutOfRange`] if the value does not fit in `i64`.
+    pub fn get_i64(&self, index: usize) -> Result<Option<i64>> {
+        let col = self.column_checked(index)?;
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
+        };
+        match col.col_type {
+            ColumnType::SmallInt => {
+                let bytes: [u8; 2] = raw
+                    .try_into()
+                    .map_err(|_| Error::Protocol("Invalid SmallInt wire length".into()))?;
+                Ok(Some(i64::from(i16::from_be_bytes(bytes))))
+            }
+            ColumnType::Int | ColumnType::Serial => {
+                let bytes: [u8; 4] = raw
+                    .try_into()
+                    .map_err(|_| Error::Protocol("Invalid Int wire length".into()))?;
+                Ok(Some(i64::from(i32::from_be_bytes(bytes))))
+            }
+            ColumnType::BigInt | ColumnType::BigSerial => {
+                let bytes: [u8; 8] = raw
+                    .try_into()
+                    .map_err(|_| Error::Protocol("Invalid BigInt wire length".into()))?;
+                Ok(Some(i64::from_be_bytes(bytes)))
+            }
+            ColumnType::Int8 | ColumnType::Serial8 => Ok(Some(Self::decode_int8_slice(raw)?)),
+            ColumnType::Decimal | ColumnType::Money => {
+                let qual = u16::try_from(col.encoded_length).map_err(|_| {
+                    Error::Protocol(format!(
+                        "Invalid decimal qualifier length {}",
+                        col.encoded_length
+                    ))
+                })?;
+                let dec = decimal_decode_wire(raw, qual)?;
+                if dec.is_null {
+                    return Ok(None);
+                }
+                Ok(Some(dec.to_i64()?))
+            }
+            _ => Err(Error::TypeMismatch {
+                expected: "integer or decimal",
+                found: col.col_type.name(),
+            }),
         }
-        match raw[0] {
+    }
+
+    /// Reads a numeric column (`FLOAT`, `SMALLFLOAT`, `DECIMAL`, `MONEY`, or integer types)
+    /// as `f64`.
+    ///
+    /// # Errors
+    /// Returns [`Error::TypeMismatch`] if the column is not a numeric type.
+    pub fn get_f64(&self, index: usize) -> Result<Option<f64>> {
+        let col = self.column_checked(index)?;
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
+        };
+        match col.col_type {
+            ColumnType::Float => {
+                let bytes: [u8; 8] = raw
+                    .try_into()
+                    .map_err(|_| Error::Protocol("Invalid Float wire length".into()))?;
+                Ok(Some(f64::from_be_bytes(bytes)))
+            }
+            ColumnType::SmallFloat => {
+                let bytes: [u8; 4] = raw
+                    .try_into()
+                    .map_err(|_| Error::Protocol("Invalid SmallFloat wire length".into()))?;
+                Ok(Some(f64::from(f32::from_be_bytes(bytes))))
+            }
+            ColumnType::Decimal | ColumnType::Money => {
+                let qual = u16::try_from(col.encoded_length).map_err(|_| {
+                    Error::Protocol(format!(
+                        "Invalid decimal qualifier length {}",
+                        col.encoded_length
+                    ))
+                })?;
+                let dec = decimal_decode_wire(raw, qual)?;
+                if dec.is_null {
+                    return Ok(None);
+                }
+                let parsed = dec.to_string().parse::<f64>().map_err(|_| {
+                    Error::OutOfRange(format!("Decimal value '{dec}' cannot be represented as f64"))
+                })?;
+                if !parsed.is_finite() {
+                    return Err(Error::OutOfRange(format!(
+                        "Decimal value '{dec}' overflows f64"
+                    )));
+                }
+                Ok(Some(parsed))
+            }
+            ColumnType::SmallInt
+            | ColumnType::Int
+            | ColumnType::Serial
+            | ColumnType::BigInt
+            | ColumnType::BigSerial
+            | ColumnType::Int8
+            | ColumnType::Serial8 => {
+                let Some(v) = self.get_i64(index)? else {
+                    return Ok(None);
+                };
+                // Lossy conversion for integers > 2^53 is inherent to IEEE-754 double and
+                // matches libsqli's sqli_result_get_double.
+                Ok(Some(v as f64))
+            }
+            _ => Err(Error::TypeMismatch {
+                expected: "floating-point or numeric",
+                found: col.col_type.name(),
+            }),
+        }
+    }
+
+    /// Reads a floating-point column (`SMALLFLOAT` or `FLOAT`) as `f32`.
+    ///
+    /// # Errors
+    /// Returns [`Error::TypeMismatch`] if the column is not `SMALLFLOAT` or `FLOAT`.
+    pub fn get_f32(&self, index: usize) -> Result<Option<f32>> {
+        let col = self.column_checked(index)?;
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
+        };
+        match col.col_type {
+            ColumnType::SmallFloat => {
+                let bytes: [u8; 4] = raw
+                    .try_into()
+                    .map_err(|_| Error::Protocol("Invalid SmallFloat wire length".into()))?;
+                Ok(Some(f32::from_be_bytes(bytes)))
+            }
+            ColumnType::Float => {
+                let bytes: [u8; 8] = raw
+                    .try_into()
+                    .map_err(|_| Error::Protocol("Invalid Float wire length".into()))?;
+                let d = f64::from_be_bytes(bytes);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "explicit f64 -> f32 narrowing checked for infinity overflow below"
+                )]
+                let f = d as f32;
+                if d.is_finite() && !f.is_finite() {
+                    return Err(Error::OutOfRange("Float value overflows f32".into()));
+                }
+                Ok(Some(f))
+            }
+            _ => Err(Error::TypeMismatch {
+                expected: "SMALLFLOAT or FLOAT",
+                found: col.col_type.name(),
+            }),
+        }
+    }
+
+    /// Reads a boolean column (`BOOL`, `DBOOLEAN`, or single-char text `'t'`/`'f'`/`'1'`/`'0'`)
+    /// as `bool`.
+    ///
+    /// # Errors
+    /// Returns [`Error::TypeMismatch`] if the column is not boolean or character-typed.
+    pub fn get_bool(&self, index: usize) -> Result<Option<bool>> {
+        let col = self.column_checked(index)?;
+        if !matches!(
+            col.col_type,
+            ColumnType::Bool
+                | ColumnType::DBoolean
+                | ColumnType::Char
+                | ColumnType::NChar
+                | ColumnType::VarChar
+                | ColumnType::NVarChar
+                | ColumnType::LVarChar
+        ) {
+            return Err(Error::TypeMismatch {
+                expected: "BOOLEAN",
+                found: col.col_type.name(),
+            });
+        }
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
+        };
+        let Some(&first) = raw.first() else {
+            return Ok(None);
+        };
+        match first {
             0 | b'0' | b'f' | b'F' | b'n' | b'N' => Ok(Some(false)),
             1 | 0xFF | b'1' | b't' | b'T' | b'y' | b'Y' => Ok(Some(true)),
-            _ => Ok(Some(raw[0] != 0)),
+            _ => Err(Error::InvalidArgument(format!(
+                "Invalid boolean byte 0x{first:02x} in column {index}"
+            ))),
         }
     }
 
     pub fn get_interval(&self, index: usize) -> Result<Option<crate::types::datetime::Interval>> {
-        let col = self.columns.get(index).ok_or_else(|| {
-            Error::OutOfRange(format!("Column {index} out of range"))
-        })?;
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
+        let col = self.column_checked(index)?;
+        if col.col_type != ColumnType::Interval {
+            return Err(Error::TypeMismatch {
+                expected: "INTERVAL",
+                found: col.col_type.name(),
+            });
+        }
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
         };
-        let iv = crate::types::datetime::interval_decode_wire(raw, col.encoded_length as u16)?;
+        let qual = u16::try_from(col.encoded_length).map_err(|_| {
+            Error::Protocol(format!(
+                "Invalid interval qualifier length {}",
+                col.encoded_length
+            ))
+        })?;
+        let iv = crate::types::datetime::interval_decode_wire(raw, qual)?;
         if iv.is_null {
             Ok(None)
         } else {
@@ -538,14 +713,23 @@ impl Row {
     }
 
     pub fn get_decimal(&self, index: usize) -> Result<Option<Decimal>> {
-        let col = self.columns.get(index).ok_or_else(|| {
-            Error::OutOfRange(format!("Column {index} out of range"))
-        })?;
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
+        let col = self.column_checked(index)?;
+        if !matches!(col.col_type, ColumnType::Decimal | ColumnType::Money) {
+            return Err(Error::TypeMismatch {
+                expected: "DECIMAL or MONEY",
+                found: col.col_type.name(),
+            });
+        }
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
         };
-        let dec = decimal_decode_wire(raw, col.encoded_length as u16)?;
+        let qual = u16::try_from(col.encoded_length).map_err(|_| {
+            Error::Protocol(format!(
+                "Invalid decimal qualifier length {}",
+                col.encoded_length
+            ))
+        })?;
+        let dec = decimal_decode_wire(raw, qual)?;
         if dec.is_null {
             Ok(None)
         } else {
@@ -554,9 +738,15 @@ impl Row {
     }
 
     pub fn get_date(&self, index: usize) -> Result<Option<Date>> {
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
+        let col = self.column_checked(index)?;
+        if col.col_type != ColumnType::Date {
+            return Err(Error::TypeMismatch {
+                expected: "DATE",
+                found: col.col_type.name(),
+            });
+        }
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
         };
         let date = date_decode_wire(raw)?;
         if date.is_null {
@@ -567,19 +757,63 @@ impl Row {
     }
 
     pub fn get_datetime(&self, index: usize) -> Result<Option<DateTime>> {
-        let col = self.columns.get(index).ok_or_else(|| {
-            Error::OutOfRange(format!("Column {index} out of range"))
-        })?;
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok(None),
+        let col = self.column_checked(index)?;
+        if col.col_type != ColumnType::DateTime {
+            return Err(Error::TypeMismatch {
+                expected: "DATETIME",
+                found: col.col_type.name(),
+            });
+        }
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
         };
-        let dt = datetime_decode_wire(raw, col.encoded_length as u16)?;
+        let qual = u16::try_from(col.encoded_length).map_err(|_| {
+            Error::Protocol(format!(
+                "Invalid datetime qualifier length {}",
+                col.encoded_length
+            ))
+        })?;
+        let dt = datetime_decode_wire(raw, qual)?;
         if dt.is_null {
             Ok(None)
         } else {
             Ok(Some(dt))
         }
+    }
+
+    /// Streams the raw bytes of column `index` to `cb` in chunks of at most `chunk_size` bytes,
+    /// mirroring `libsqli`'s `sqli_result_stream_bytes`.
+    ///
+    /// Returns `Ok(None)` if the column is SQL `NULL`, or `Ok(Some(bytes_delivered))` otherwise.
+    /// Returning `Ok(false)` from `cb` stops streaming early without error.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidArgument`] if `chunk_size == 0`.
+    /// - [`Error::OutOfRange`] if `index` is out of bounds.
+    /// - Any error returned by `cb`.
+    pub fn stream_bytes<F>(&self, index: usize, chunk_size: usize, mut cb: F) -> Result<Option<usize>>
+    where
+        F: FnMut(&[u8]) -> Result<bool>,
+    {
+        if chunk_size == 0 {
+            return Err(Error::InvalidArgument(
+                "chunk_size must be greater than zero".into(),
+            ));
+        }
+        let Some(raw) = self.get_raw_column(index)? else {
+            return Ok(None);
+        };
+        let mut delivered: usize = 0;
+        for chunk in raw.chunks(chunk_size) {
+            let keep_going = cb(chunk)?;
+            delivered = delivered
+                .checked_add(chunk.len())
+                .ok_or_else(|| Error::OutOfRange("streamed byte count overflow".into()))?;
+            if !keep_going {
+                break;
+            }
+        }
+        Ok(Some(delivered))
     }
 
     /// Returns a string representation suitable for table display (or "NULL" if null).
@@ -791,5 +1025,86 @@ mod tests {
         let bool_cols = vec![ColumnInfo::new("flag", ColumnType::Bool, 0, 0, 0, 1)];
         let row = Row::new(vec![0u8, 0, 0, 0, 0], bool_cols);
         assert_eq!(row.get_raw_column(0).unwrap(), None);
+    }
+
+    #[test]
+    fn test_checked_getters_reject_type_mismatch_and_check_decimal_exactness() {
+        use crate::types::decimal::decimal_encode_wire;
+
+        // Column 0: DATE (4 bytes), Column 1: DECIMAL(10, 2) = 42.00, Column 2: DECIMAL(10, 2) = 42.25
+        let dec_qual: u16 = (10 << 8) | 2;
+        let dec_width = decimal_wire_size(dec_qual).unwrap();
+        let cols = vec![
+            ColumnInfo::new("created_on", ColumnType::Date, 0, 4, 0, 1),
+            ColumnInfo::new("exact_amt", ColumnType::Decimal, 0, u32::try_from(dec_width).unwrap(), 4, 2),
+            ColumnInfo::new("frac_amt", ColumnType::Decimal, 0, u32::try_from(dec_width).unwrap(), 4 + u32::try_from(dec_width).unwrap(), 3),
+        ];
+        // Note: encoded_length stores the decimal qualifier for Decimal columns on the wire.
+        let cols = vec![
+            cols[0].clone(),
+            ColumnInfo::new("exact_amt", ColumnType::Decimal, 0, u32::from(dec_qual), 4, 2),
+            ColumnInfo::new("frac_amt", ColumnType::Decimal, 0, u32::from(dec_qual), 4 + u32::try_from(dec_width).unwrap(), 3),
+        ];
+
+        let mut tuple = Vec::new();
+        tuple.extend_from_slice(&0i32.to_be_bytes()); // 1899-12-31
+        let mut d1 = [0u8; 18];
+        let l1 = decimal_encode_wire(&"42.00".parse().unwrap(), dec_qual, &mut d1).unwrap();
+        tuple.extend_from_slice(&d1[..l1]);
+        let mut d2 = [0u8; 18];
+        let l2 = decimal_encode_wire(&"42.25".parse().unwrap(), dec_qual, &mut d2).unwrap();
+        tuple.extend_from_slice(&d2[..l2]);
+
+        let row = Row::new(tuple, cols);
+        assert_eq!(row.column_index("CREATED_ON"), Some(0));
+        assert_eq!(row.column_index("exact_amt"), Some(1));
+        assert_eq!(row.column_index("missing"), None);
+
+        // DATE is 4 bytes, but get_i32/get_f32/get_bool MUST reject it with TypeMismatch!
+        assert!(matches!(row.get_i32(0), Err(Error::TypeMismatch { .. })));
+        assert!(matches!(row.get_f32(0), Err(Error::TypeMismatch { .. })));
+        assert!(matches!(row.get_bool(0), Err(Error::TypeMismatch { .. })));
+        assert!(row.get_date(0).unwrap().is_some());
+
+        // Integral DECIMAL converts cleanly to i64/i32/i16; fractional DECIMAL returns Inexact.
+        assert_eq!(row.get_i64(1).unwrap(), Some(42));
+        assert_eq!(row.get_i32(1).unwrap(), Some(42));
+        assert_eq!(row.get_i16(1).unwrap(), Some(42));
+        assert!(matches!(row.get_i64(2), Err(Error::Inexact(_))));
+        assert!((row.get_f64(2).unwrap().unwrap() - 42.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_stream_bytes_chunks_and_early_stop() {
+        let cols = vec![ColumnInfo::new("payload", ColumnType::VarChar, 0, 16, 0, 1)];
+        let mut tuple = Vec::new();
+        tuple.push(7);
+        tuple.extend_from_slice(b"abcdefg");
+        let row = Row::new(tuple, cols);
+
+        let mut collected = Vec::new();
+        let total = row
+            .stream_bytes(0, 3, |chunk| {
+                collected.push(chunk.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(total, Some(7));
+        assert_eq!(collected, vec![b"abc".to_vec(), b"def".to_vec(), b"g".to_vec()]);
+
+        let mut stopped = Vec::new();
+        let partial = row
+            .stream_bytes(0, 3, |chunk| {
+                stopped.push(chunk.to_vec());
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(partial, Some(3));
+        assert_eq!(stopped, vec![b"abc".to_vec()]);
+
+        assert!(matches!(
+            row.stream_bytes(0, 0, |_| Ok(true)),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }
