@@ -223,13 +223,13 @@ use sqlicon_rs::{Connection, IsolationLevel};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = Connection::connect_uri("informix+onsoctcp://informix:secret@127.0.0.1:9089/stores7?INFORMIXSERVER=ol_iep").await?;
 
-    conn.set_isolation(IsolationLevel::CommittedRead).await?;
+    conn.set_isolation_level(IsolationLevel::CommittedRead).await?;
     conn.begin().await?;
 
     conn.execute("UPDATE account SET balance = balance - 100 WHERE id = 1").await?;
-    
-    // Set a named savepoint
-    conn.savepoint_set("sp1").await?;
+
+    // Set a named savepoint (`unique = false`)
+    conn.savepoint_set("sp1", false).await?;
     
     match conn.execute("UPDATE account SET balance = balance + 100 WHERE id = 2").await {
         Ok(_) => {
@@ -298,7 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Running Queries
 
 ```bash
-cargo run -- -h 127.0.0.1 -p 9089 -s ol_iep -d stores7 -u informix -w secret -c "SELECT FIRST 10 tabname FROM systables"
+cargo run -- --host 127.0.0.1 --port 9089 --server ol_iep --database stores7 --user informix --password secret -c "SELECT FIRST 10 tabname FROM systables"
 ```
 
 ### Profile Management
@@ -307,10 +307,10 @@ Credentials can be stored encrypted with hardware-bound keys:
 
 ```bash
 # Save profile
-cargo run -- profile add prod --host 10.0.0.5 --port 9089 --server ol_prod --database erp --user informix
+cargo run -- --profile-create prod --host 10.0.0.5 --port 9089 --server ol_prod --database erp --user informix --password secret
 
 # Connect using profile
-cargo run -- -P prod -c "SELECT count(*) FROM orders"
+cargo run -- -p prod -c "SELECT count(*) FROM orders"
 ```
 
 ---
@@ -366,7 +366,7 @@ export INFORMIX_DB="stores7"
 export INFORMIX_USER="informix"
 export INFORMIX_PASS="secret"
 
-cargo test --test live_test
+cargo test --test live_pool_test --test live_stream_test --test live_types_matrix --test live_transaction_tests
 ```
 
 ---

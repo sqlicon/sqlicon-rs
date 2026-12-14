@@ -158,15 +158,13 @@ pub fn encrypt_profile_secret(plain: &str) -> Result<String> {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
-    fn test_decrypt_live_vdademo_profile() {
-        // From ~/.config/sqlicon/profiles.conf:
-        let enc = "2SniQtRpEk1dITZPrBCuBlJq5I2wAJbtutVkhGUTNlk/";
-        let plain = decrypt_profile_secret(enc).unwrap();
-        assert_eq!(plain, "admin");
+    fn test_corrupt_and_empty_secrets() {
+        assert_eq!(encrypt_profile_secret("").unwrap(), "");
+        assert_eq!(decrypt_profile_secret("").unwrap(), "");
+        assert!(decrypt_profile_secret("not-valid-base64!!!").is_err());
+        assert!(decrypt_profile_secret("AAAA").is_err());
     }
-
 
     #[test]
     fn test_roundtrip_encryption() {

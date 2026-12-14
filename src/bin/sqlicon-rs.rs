@@ -1,14 +1,75 @@
 //! sqlicon-rs - command-line interface and interactive shell for Informix.
 
+use sqlicon_rs::statement::split_sql_statements;
 use sqlicon_rs::{
-    ConnectParams, Connection, Profile, ProfileStore, QueryResult,
+    query, ColumnType, ConnectParams, Connection, Profile, ProfileStore, QueryResult, Row, SslMode,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process;
 use std::time::Instant;
+
+// Structured exit codes mirroring `libsqli/tools/sqlicon_cli.c`.
+const EXIT_SQL_ERROR: i32 = 1;
+const EXIT_CONN_ERROR: i32 = 2;
+const EXIT_MISUSE: i32 = 3;
+const EXIT_PROFILE_EXISTS: i32 = 4;
+const EXIT_PROFILE_NOT_FOUND: i32 = 5;
+const EXIT_PROFILE_DECRYPT_FAIL: i32 = 6;
+
+fn init_logging(cli_level: Option<&str>) {
+    let level_str = cli_level
+        .map(str::to_string)
+        .or_else(|| env::var("SQLI_LOG_LEVEL").ok())
+        .unwrap_or_else(|| "none".to_string());
+    let lower = level_str.to_ascii_lowercase();
+    let directive = match lower.as_str() {
+        "none" | "off" | "" => return,
+        "error" => "error",
+        "warn" | "warning" => "warn",
+        "info" => "info",
+        "debug" => "debug",
+        "trace" => "trace",
+        other => other,
+    };
+
+    let filter = tracing_subscriber::EnvFilter::new(directive);
+    if let Ok(log_path) = env::var("SQLI_LOG_FILE") {
+        if !log_path.is_empty() {
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                let _ = tracing_subscriber::fmt()
+                    .with_env_filter(filter)
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file))
+                    .try_init();
+                return;
+            }
+        }
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .try_init();
+}
+
+/// Validates an Informix identifier (table/database name) before using it in DDL/SELECT
+/// statements where SQL parameters cannot be bound.
+fn validate_sql_identifier(ident: &str) -> Result<&str, String> {
+    if ident.is_empty() || ident.len() > 128 {
+        return Err(format!("invalid SQL identifier '{ident}'"));
+    }
+    let mut chars = ident.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if !first_ok || !rest_ok {
+        return Err(format!("invalid SQL identifier '{ident}'"));
+    }
+    Ok(ident)
+}
 
 fn print_help() {
     println!(
@@ -44,10 +105,17 @@ Connection/profile options:
       --password <value>   Password
       --client-locale <v>  Client locale
       --db-locale <v>      Database locale
+      --ssl                Enable TLS (onsocssl)
+      --ssl-verify         Verify TLS server certificate and hostname
+      --ssl-ca-file <path> Path to PEM CA bundle for TLS verification
+      --mode <fmt>         Initial output mode (aligned|csv|line|json|markdown)
+      --bail               Stop executing script on first SQL error
+      --log-level <lvl>    Diagnostic log level (none|error|warn|info|debug)
 
 Environment (connection operations):
   SQLI_HOST, SQLI_PORT, SQLI_SERVER, SQLI_DATABASE (or SQLI_DB),
-  SQLI_USER, SQLI_PASSWORD, SQLI_CLIENT_LOCALE, SQLI_DB_LOCALE
+  SQLI_USER, SQLI_PASSWORD, SQLI_CLIENT_LOCALE, SQLI_DB_LOCALE,
+  SQLI_LOG_LEVEL, SQLI_LOG_FILE, SQLICON_DUMP_FETCHLOB
   Fallbacks: INFORMIXSERVER, CLIENT_LOCALE, DB_LOCALE
 "#
     );
@@ -78,6 +146,12 @@ struct CliArgs {
     password: Option<String>,
     client_locale: Option<String>,
     db_locale: Option<String>,
+    ssl_enable: Option<bool>,
+    ssl_verify_peer: Option<bool>,
+    ssl_ca_file: Option<String>,
+    mode: Option<OutputMode>,
+    bail: bool,
+    log_level: Option<String>,
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
@@ -149,6 +223,22 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             "--db-locale" => {
                 args.db_locale = Some(iter.next().ok_or("Missing argument for --db-locale")?);
             }
+            "--ssl" => args.ssl_enable = Some(true),
+            "--ssl-verify" => {
+                args.ssl_enable = Some(true);
+                args.ssl_verify_peer = Some(true);
+            }
+            "--ssl-ca-file" => {
+                args.ssl_ca_file = Some(iter.next().ok_or("Missing argument for --ssl-ca-file")?);
+            }
+            "--mode" => {
+                let m = iter.next().ok_or("Missing argument for --mode")?;
+                args.mode = Some(parse_output_mode(&m)?);
+            }
+            "--bail" => args.bail = true,
+            "--log-level" => {
+                args.log_level = Some(iter.next().ok_or("Missing argument for --log-level")?);
+            }
             other => {
                 if let Some(val) = other.strip_prefix("--command=") {
                     args.command = Some(val.to_string());
@@ -181,6 +271,12 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                     args.client_locale = Some(val.to_string());
                 } else if let Some(val) = other.strip_prefix("--db-locale=") {
                     args.db_locale = Some(val.to_string());
+                } else if let Some(val) = other.strip_prefix("--ssl-ca-file=") {
+                    args.ssl_ca_file = Some(val.to_string());
+                } else if let Some(val) = other.strip_prefix("--mode=") {
+                    args.mode = Some(parse_output_mode(val)?);
+                } else if let Some(val) = other.strip_prefix("--log-level=") {
+                    args.log_level = Some(val.to_string());
                 } else {
                     return Err(format!("Unknown option: {other}"));
                 }
@@ -279,7 +375,44 @@ fn build_connect_params(args: &CliArgs, store: &ProfileStore) -> Result<ConnectP
     }
     params = params.locales(client_locale, db_locale);
 
+    let ssl_enable = args
+        .ssl_enable
+        .or_else(|| prof.and_then(|p| p.ssl_enable))
+        .unwrap_or(false);
+    let ssl_verify_peer = args
+        .ssl_verify_peer
+        .or_else(|| prof.and_then(|p| p.ssl_verify_peer))
+        .unwrap_or(false);
+    let ssl_ca_file = args
+        .ssl_ca_file
+        .clone()
+        .or_else(|| prof.and_then(|p| p.ssl_ca_file.clone()));
+
+    if ssl_enable {
+        params = params.ssl(if ssl_verify_peer {
+            SslMode::EnabledVerifyPeer
+        } else {
+            SslMode::Enabled
+        });
+    }
+    if let Some(ca) = ssl_ca_file {
+        params = params.ssl_ca_file(ca);
+    }
+
     Ok(params)
+}
+
+fn parse_output_mode(s: &str) -> Result<OutputMode, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "aligned" => Ok(OutputMode::Aligned),
+        "csv" => Ok(OutputMode::Csv),
+        "line" => Ok(OutputMode::Line),
+        "json" => Ok(OutputMode::Json),
+        "markdown" | "md" => Ok(OutputMode::Markdown),
+        other => Err(format!(
+            "Invalid output mode '{other}': expected aligned|csv|line|json|markdown"
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,17 +471,47 @@ impl ShellRuntime {
         if let Some(path) = self.once_path.take() {
             let file = OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(true)
                 .open(path)?;
             Ok(Box::new(file))
         } else if let Some(ref path) = self.output_path {
             let file = OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(true)
                 .open(path)?;
             Ok(Box::new(file))
         } else {
             Ok(Box::new(io::stdout()))
+        }
+    }
+}
+
+/// Formats a single cell for CLI output, rendering `<BLOB>` / `<CLOB>` / `<BYTE>` placeholders
+/// for binary/smart-LOB columns and rejecting embedded NUL bytes (mirroring `libsqli/tools/sqlicon_output.c`).
+fn format_cli_cell(row: &Row, col_idx: usize, null_value: &str) -> Result<String, io::Error> {
+    let Some(col) = row.column(col_idx) else {
+        return Ok(null_value.to_string());
+    };
+    if row.is_null(col_idx) {
+        return Ok(null_value.to_string());
+    }
+    match col.col_type {
+        ColumnType::Blob => Ok("<BLOB>".to_string()),
+        ColumnType::Clob => Ok("<CLOB>".to_string()),
+        ColumnType::Byte => Ok("<BYTE>".to_string()),
+        _ => {
+            let val = row.get_display_value(col_idx).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("value decode failed: {e}"))
+            })?;
+            if val.as_bytes().contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("column '{}' contains an embedded NUL byte", col.name),
+                ));
+            }
+            Ok(val)
         }
     }
 }
@@ -551,6 +714,100 @@ fn is_query_sql(sql: &str) -> bool {
     )
 }
 
+async fn render_stream(
+    out: &mut dyn Write,
+    rt: &ShellRuntime,
+    stream: &mut sqlicon_rs::RowStream<'_>,
+) -> Result<(), sqlicon_rs::Error> {
+    let cols = stream.columns().to_vec();
+    if cols.is_empty() {
+        return Ok(());
+    }
+
+    match rt.mode {
+        OutputMode::Csv => {
+            if rt.headers {
+                let hdr: Vec<String> = cols.iter().map(|c| escape_csv_value(&c.name)).collect();
+                writeln!(out, "{}", hdr.join(",")).map_err(sqlicon_rs::Error::Io)?;
+            }
+            while let Some(row) = stream.next().await? {
+                let mut cells = Vec::with_capacity(cols.len());
+                for i in 0..cols.len() {
+                    let v = format_cli_cell(&row, i, &rt.null_value).map_err(sqlicon_rs::Error::Io)?;
+                    cells.push(escape_csv_value(&v));
+                }
+                writeln!(out, "{}", cells.join(",")).map_err(sqlicon_rs::Error::Io)?;
+            }
+        }
+        OutputMode::Line => {
+            let max_name_len = cols.iter().map(|c| c.name.len()).max().unwrap_or(0);
+            let mut row_num = 0usize;
+            while let Some(row) = stream.next().await? {
+                if row_num > 0 {
+                    writeln!(out).map_err(sqlicon_rs::Error::Io)?;
+                }
+                for (i, col) in cols.iter().enumerate() {
+                    let v = format_cli_cell(&row, i, &rt.null_value).map_err(sqlicon_rs::Error::Io)?;
+                    writeln!(out, "{:>width$} = {}", col.name, v, width = max_name_len)
+                        .map_err(sqlicon_rs::Error::Io)?;
+                }
+                row_num += 1;
+            }
+        }
+        OutputMode::Json => {
+            writeln!(out, "[").map_err(sqlicon_rs::Error::Io)?;
+            let mut first = true;
+            while let Some(row) = stream.next().await? {
+                if !first {
+                    writeln!(out, ",").map_err(sqlicon_rs::Error::Io)?;
+                }
+                first = false;
+                write!(out, "  {{").map_err(sqlicon_rs::Error::Io)?;
+                for (i, col) in cols.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, ", ").map_err(sqlicon_rs::Error::Io)?;
+                    }
+                    write!(out, "{}: ", escape_json_string(&col.name))
+                        .map_err(sqlicon_rs::Error::Io)?;
+                    if row.is_null(i) {
+                        write!(out, "null").map_err(sqlicon_rs::Error::Io)?;
+                    } else {
+                        let v = format_cli_cell(&row, i, &rt.null_value)
+                            .map_err(sqlicon_rs::Error::Io)?;
+                        write!(out, "{}", escape_json_string(&v))
+                            .map_err(sqlicon_rs::Error::Io)?;
+                    }
+                }
+                write!(out, "}}").map_err(sqlicon_rs::Error::Io)?;
+            }
+            if !first {
+                writeln!(out).map_err(sqlicon_rs::Error::Io)?;
+            }
+            writeln!(out, "]").map_err(sqlicon_rs::Error::Io)?;
+        }
+        OutputMode::Markdown => {
+            if rt.headers {
+                let hdr: Vec<String> = cols.iter().map(|c| escape_markdown_cell(&c.name)).collect();
+                writeln!(out, "| {} |", hdr.join(" | ")).map_err(sqlicon_rs::Error::Io)?;
+                let sep: Vec<&str> = cols.iter().map(|_| "---").collect();
+                writeln!(out, "| {} |", sep.join(" | ")).map_err(sqlicon_rs::Error::Io)?;
+            }
+            while let Some(row) = stream.next().await? {
+                let mut cells = Vec::with_capacity(cols.len());
+                for i in 0..cols.len() {
+                    let v = format_cli_cell(&row, i, &rt.null_value).map_err(sqlicon_rs::Error::Io)?;
+                    cells.push(escape_markdown_cell(&v));
+                }
+                writeln!(out, "| {} |", cells.join(" | ")).map_err(sqlicon_rs::Error::Io)?;
+            }
+        }
+        OutputMode::Aligned => {}
+    }
+
+    out.flush().map_err(sqlicon_rs::Error::Io)?;
+    Ok(())
+}
+
 async fn execute_statement(
     conn: &mut Connection,
     rt: &mut ShellRuntime,
@@ -562,27 +819,31 @@ async fn execute_statement(
     }
 
     let start = Instant::now();
-    let mut writer = match rt.get_writer() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("error: cannot open output destination: {e}");
-            return Ok(());
-        }
-    };
+    let mut writer = rt.get_writer().map_err(sqlicon_rs::Error::Io)?;
 
     if is_query_sql(trimmed) {
-        let res = conn.query(trimmed).await?;
-        let elapsed = start.elapsed();
-        if let Err(e) = render_result(&mut *writer, rt, &res) {
-            eprintln!("error: write failed: {e}");
-        }
-        if rt.timer_on {
-            eprintln!("Run Time: {:0.3}s", elapsed.as_secs_f64());
+        if rt.mode == OutputMode::Aligned {
+            let res = conn.query(trimmed).await?;
+            let elapsed = start.elapsed();
+            render_result(&mut *writer, rt, &res).map_err(sqlicon_rs::Error::Io)?;
+            writer.flush().map_err(sqlicon_rs::Error::Io)?;
+            if rt.timer_on {
+                eprintln!("Run Time: {:0.3}s", elapsed.as_secs_f64());
+            }
+        } else {
+            let mut stream = conn.query_stream(trimmed).await?;
+            render_stream(&mut *writer, rt, &mut stream).await?;
+            let elapsed = start.elapsed();
+            if rt.timer_on {
+                eprintln!("Run Time: {:0.3}s", elapsed.as_secs_f64());
+            }
         }
     } else {
         let result = conn.execute(trimmed).await?;
         let elapsed = start.elapsed();
-        let _ = writeln!(writer, "{} row(s) affected", result.rows_affected);
+        writeln!(writer, "{} row(s) affected", result.rows_affected)
+            .map_err(sqlicon_rs::Error::Io)?;
+        writer.flush().map_err(sqlicon_rs::Error::Io)?;
         if rt.timer_on {
             eprintln!("Run Time: {:0.3}s", elapsed.as_secs_f64());
         }
@@ -596,44 +857,22 @@ async fn execute_script(
     rt: &mut ShellRuntime,
     script: &str,
 ) -> Result<(), sqlicon_rs::Error> {
-    let mut pending = String::new();
+    let mut sql_buf = String::new();
+
     for line in script.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("--") || trimmed.starts_with('#') {
-            continue;
-        }
-
-        if pending.trim().is_empty() && trimmed.starts_with('.') {
+        if sql_buf.trim().is_empty() && trimmed.starts_with('.') {
             let _ = handle_dot_command(conn, rt, trimmed).await;
             continue;
         }
-
-        if !pending.is_empty() {
-            pending.push(' ');
-        }
-        pending.push_str(trimmed);
-
-        while let Some(semi_pos) = pending.find(';') {
-            let stmt = pending[..semi_pos].trim().to_string();
-            pending = pending[semi_pos + 1..].to_string();
-            if !stmt.is_empty() {
-                if stmt.starts_with('.') {
-                    let _ = handle_dot_command(conn, rt, &stmt).await;
-                } else if let Err(e) = execute_statement(conn, rt, &stmt).await {
-                    eprintln!("error: {e}");
-                    if rt.bail_on_error {
-                        return Err(e);
-                    }
-                }
-            }
-        }
+        sql_buf.push_str(line);
+        sql_buf.push('\n');
     }
 
-    let remainder = pending.trim();
-    if !remainder.is_empty() {
-        if remainder.starts_with('.') {
-            let _ = handle_dot_command(conn, rt, remainder).await;
-        } else if let Err(e) = execute_statement(conn, rt, remainder).await {
+    for stmt in split_sql_statements(&sql_buf) {
+        if stmt.starts_with('.') {
+            let _ = handle_dot_command(conn, rt, &stmt).await;
+        } else if let Err(e) = execute_statement(conn, rt, &stmt).await {
             eprintln!("error: {e}");
             if rt.bail_on_error {
                 return Err(e);
@@ -964,17 +1203,18 @@ fn handle_dot_command<'a>(
             }
         }
         ".use" => {
-            if arg.is_empty() {
-                eprintln!("error: .use requires database name");
-            } else {
-                let sql = format!("DATABASE {arg}");
-                match conn.execute(&sql).await {
-                    Ok(_) => {
-                        conn.set_current_database(arg.to_string());
-                        println!("Active database switched to: {arg}");
+            match validate_sql_identifier(arg) {
+                Ok(db_ident) => {
+                    let sql = format!("DATABASE {db_ident}");
+                    match conn.execute(&sql).await {
+                        Ok(_) => {
+                            conn.set_current_database(db_ident.to_string());
+                            println!("Active database switched to: {db_ident}");
+                        }
+                        Err(e) => eprintln!("error: {e}"),
                     }
-                    Err(e) => eprintln!("error: {e}"),
                 }
+                Err(e) => eprintln!("error: .use: {e}"),
             }
         }
         ".status" => {
@@ -1006,14 +1246,22 @@ fn handle_dot_command<'a>(
             if arg.is_empty() {
                 eprintln!("error: .schema requires table name");
             } else {
-                let sql = format!(
-                    "SELECT c.colno, c.colname, c.coltype, c.collength \
-                     FROM syscolumns c, systables t \
-                     WHERE t.tabid = c.tabid \
-                     AND t.tabname = '{arg}' \
-                     ORDER BY c.colno"
-                );
-                match conn.query(&sql).await {
+                const SCHEMA_SQL: &str = r"
+SELECT
+  c.colno,
+  c.colname,
+  c.coltype,
+  c.collength
+FROM
+  syscolumns c,
+  systables t
+WHERE
+  t.tabid = c.tabid
+  AND t.tabname = ?
+ORDER BY
+  c.colno
+";
+                match query(SCHEMA_SQL).bind(arg).fetch_all(conn).await {
                     Ok(res) if !res.rows.is_empty() => {
                         let mut writer = match rt.get_writer() {
                             Ok(w) => w,
@@ -1048,8 +1296,8 @@ fn handle_dot_command<'a>(
             if arg.is_empty() {
                 eprintln!("error: .indexes requires table name");
             } else {
-                let tab_sql = format!("SELECT tabid FROM systables WHERE tabname = '{arg}'");
-                let tab_res = match conn.query(&tab_sql).await {
+                const TABID_SQL: &str = "SELECT tabid FROM systables WHERE tabname = ?";
+                let tab_res = match query(TABID_SQL).bind(arg).fetch_all(conn).await {
                     Ok(r) => r,
                     Err(e) => {
                         eprintln!("error: {e}");
@@ -1064,17 +1312,22 @@ fn handle_dot_command<'a>(
                     .or_else(|| tab_res.rows[0].get_display_value(0).ok().and_then(|s| s.parse().ok()))
                     .unwrap_or(0);
 
-                let idx_sql = format!(
-                    "SELECT i.idxname, i.idxtype, i.part1, i.part2, i.part3, i.part4, \
-                     i.part5, i.part6, i.part7, i.part8, i.part9, i.part10, \
-                     i.part11, i.part12, i.part13, i.part14, i.part15, i.part16 \
-                     FROM sysindexes i, systables t \
-                     WHERE t.tabid = i.tabid \
-                     AND t.tabname = '{arg}' \
-                     AND i.idxname IS NOT NULL \
-                     ORDER BY i.idxname"
-                );
-                match conn.query(&idx_sql).await {
+                const IDX_SQL: &str = r"
+SELECT
+  i.idxname, i.idxtype, i.part1, i.part2, i.part3, i.part4,
+  i.part5, i.part6, i.part7, i.part8, i.part9, i.part10,
+  i.part11, i.part12, i.part13, i.part14, i.part15, i.part16
+FROM
+  sysindexes i,
+  systables t
+WHERE
+  t.tabid = i.tabid
+  AND t.tabname = ?
+  AND i.idxname IS NOT NULL
+ORDER BY
+  i.idxname
+";
+                match query(IDX_SQL).bind(arg).fetch_all(conn).await {
                     Ok(res) => {
                         let mut writer = match rt.get_writer() {
                             Ok(w) => w,
@@ -1422,9 +1675,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e}");
-            process::exit(1);
+            process::exit(EXIT_MISUSE);
         }
     };
+
+    init_logging(args.log_level.as_deref());
 
     if let Some(code) = args.finderr {
         if let Some(desc) = sqlicon_rs::lookup_error_message(code) {
@@ -1462,11 +1717,14 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
                 if let Some(ref v) = p.client_locale { println!("client_locale={v}"); }
                 if let Some(ref v) = p.db_locale { println!("db_locale={v}"); }
+                if let Some(v) = p.ssl_enable { println!("ssl_enable={v}"); }
+                if let Some(v) = p.ssl_verify_peer { println!("ssl_verify_peer={v}"); }
+                if let Some(ref v) = p.ssl_ca_file { println!("ssl_ca_file={v}"); }
                 return Ok(());
             }
             None => {
                 eprintln!("error: profile '{name}' not found");
-                process::exit(1);
+                process::exit(EXIT_PROFILE_NOT_FOUND);
             }
         }
     }
@@ -1474,7 +1732,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(ref name) = args.profile_default {
         if !store.profiles.contains_key(name) {
             eprintln!("error: profile '{name}' not found");
-            process::exit(1);
+            process::exit(EXIT_PROFILE_NOT_FOUND);
         }
         store.default_name = Some(name.clone());
         store.save()?;
@@ -1485,7 +1743,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(ref name) = args.profile_delete {
         if !args.yes {
             eprintln!("error: deleting profile requires --yes");
-            process::exit(1);
+            process::exit(EXIT_MISUSE);
         }
         if store.profiles.remove(name).is_some() {
             if store.default_name.as_deref() == Some(name) {
@@ -1496,11 +1754,15 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             return Ok(());
         } else {
             eprintln!("error: profile '{name}' not found");
-            process::exit(1);
+            process::exit(EXIT_PROFILE_NOT_FOUND);
         }
     }
 
     if let Some(ref name) = args.profile_create {
+        if store.profiles.contains_key(name) {
+            eprintln!("error: profile '{name}' already exists");
+            process::exit(EXIT_PROFILE_EXISTS);
+        }
         let mut p = if let Some(ref uri) = args.connect_uri {
             let cp = ConnectParams::from_uri(uri)?;
             let mut prof = Profile::new(name);
@@ -1512,6 +1774,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             prof.password = Some(cp.password);
             prof.client_locale = Some(cp.client_locale);
             prof.db_locale = Some(cp.db_locale);
+            prof.ssl_enable = Some(cp.ssl_enable);
+            prof.ssl_verify_peer = Some(cp.ssl_verify_peer);
+            prof.ssl_ca_file = cp.ssl_ca_file;
             prof
         } else {
             let mut prof = Profile::new(name);
@@ -1523,6 +1788,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             prof.password = args.password.clone();
             prof.client_locale = args.client_locale.clone();
             prof.db_locale = args.db_locale.clone();
+            prof.ssl_enable = args.ssl_enable;
+            prof.ssl_verify_peer = args.ssl_verify_peer;
+            prof.ssl_ca_file = args.ssl_ca_file.clone();
             prof
         };
 
@@ -1534,6 +1802,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(ref v) = args.password { p.password = Some(v.clone()); }
         if let Some(ref v) = args.client_locale { p.client_locale = Some(v.clone()); }
         if let Some(ref v) = args.db_locale { p.db_locale = Some(v.clone()); }
+        if let Some(v) = args.ssl_enable { p.ssl_enable = Some(v); }
+        if let Some(v) = args.ssl_verify_peer { p.ssl_verify_peer = Some(v); }
+        if let Some(ref v) = args.ssl_ca_file { p.ssl_ca_file = Some(v.clone()); }
 
         store.profiles.insert(name.clone(), p);
         store.save()?;
@@ -1546,7 +1817,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Some(p) => p,
             None => {
                 eprintln!("error: profile '{name}' not found");
-                process::exit(1);
+                process::exit(EXIT_PROFILE_NOT_FOUND);
             }
         };
         if let Some(ref v) = args.host { p.host = Some(v.clone()); }
@@ -1557,35 +1828,44 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(ref v) = args.password { p.password = Some(v.clone()); }
         if let Some(ref v) = args.client_locale { p.client_locale = Some(v.clone()); }
         if let Some(ref v) = args.db_locale { p.db_locale = Some(v.clone()); }
+        if let Some(v) = args.ssl_enable { p.ssl_enable = Some(v); }
+        if let Some(v) = args.ssl_verify_peer { p.ssl_verify_peer = Some(v); }
+        if let Some(ref v) = args.ssl_ca_file { p.ssl_ca_file = Some(v.clone()); }
 
         store.save()?;
         println!("Profile '{name}' updated.");
         return Ok(());
     }
 
+    if let Some(ref test_name) = args.profile_test
+        && store.get(test_name).is_none()
+    {
+        eprintln!("error: profile '{test_name}' not found");
+        process::exit(EXIT_PROFILE_NOT_FOUND);
+    }
+
     let connect_params = match build_connect_params(&args, &store) {
         Ok(cp) => cp,
         Err(e) => {
             eprintln!("error: {e}");
-            process::exit(1);
+            if e.contains("could not be decrypted") {
+                process::exit(EXIT_PROFILE_DECRYPT_FAIL);
+            }
+            process::exit(EXIT_MISUSE);
         }
     };
-
-    if let Some(ref test_name) = args.profile_test
-        && store.get(test_name).is_none() {
-            eprintln!("error: profile '{test_name}' not found");
-            process::exit(1);
-        }
 
     let mut conn = match Connection::connect(connect_params).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: connection failed: {e}");
-            process::exit(1);
+            process::exit(EXIT_CONN_ERROR);
         }
     };
 
     let mut rt = ShellRuntime {
+        mode: args.mode.unwrap_or(OutputMode::Aligned),
+        bail_on_error: args.bail,
         conn_profile: args.profile.clone().or_else(|| store.default_name.clone()),
         ..ShellRuntime::default()
     };
@@ -1599,7 +1879,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             Err(e) => {
                 eprintln!("error: profile test query failed: {e}");
-                process::exit(1);
+                process::exit(EXIT_SQL_ERROR);
             }
         }
     }
@@ -1608,7 +1888,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(ref sql) = args.command {
         if let Err(e) = execute_script(&mut conn, &mut rt, sql).await {
             eprintln!("error: {e}");
-            process::exit(1);
+            process::exit(EXIT_SQL_ERROR);
         }
         return Ok(());
     }
@@ -1618,7 +1898,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let content = fs::read_to_string(path)?;
         if let Err(e) = execute_script(&mut conn, &mut rt, &content).await {
             eprintln!("error: {e}");
-            process::exit(1);
+            process::exit(EXIT_SQL_ERROR);
         }
         return Ok(());
     }
@@ -1629,47 +1909,93 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         io::stdin().read_to_string(&mut content)?;
         if let Err(e) = execute_script(&mut conn, &mut rt, &content).await {
             eprintln!("error: {e}");
-            process::exit(1);
+            process::exit(EXIT_SQL_ERROR);
         }
         return Ok(());
     }
 
-    // Mode: Interactive REPL
-    println!("sqlicon-rs {} - interactive shell for Informix", env!("CARGO_PKG_VERSION"));
+    // Mode: Interactive REPL (rustyline with persistent history and multiline SQL prompts)
+    println!(
+        "sqlicon-rs {} - interactive shell for Informix",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Type '.help' for dot commands or 'exit' / 'quit' to quit.\n");
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    let mut rl = rustyline::DefaultEditor::new()?;
+    let history_path = ProfileStore::config_dir()
+        .ok()
+        .map(|d| d.join("history.txt"));
+    if let Some(ref hp) = history_path {
+        let _ = rl.load_history(hp);
+    }
 
+    let mut pending = String::new();
     loop {
-        print!("sqlicon> ");
-        io::stdout().flush()?;
-
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            println!();
-            break;
-        }
-
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if trimmed.starts_with('.') {
-            if handle_dot_command(&mut conn, &mut rt, trimmed).await? {
+        let prompt = if pending.is_empty() {
+            "sqlicon> "
+        } else {
+            "...> "
+        };
+        let line = match rl.readline(prompt) {
+            Ok(l) => l,
+            Err(rustyline::error::ReadlineError::Interrupted) => {
+                if !pending.is_empty() {
+                    pending.clear();
+                    eprintln!("^C (cleared pending statement)");
+                } else {
+                    eprintln!("^C");
+                }
+                continue;
+            }
+            Err(rustyline::error::ReadlineError::Eof) => {
+                println!();
                 break;
             }
-            continue;
+            Err(err) => {
+                eprintln!("error: readline failed: {err}");
+                break;
+            }
+        };
+
+        let trimmed = line.trim();
+        if pending.is_empty() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            let _ = rl.add_history_entry(trimmed);
+            if trimmed.starts_with('.') {
+                if handle_dot_command(&mut conn, &mut rt, trimmed).await? {
+                    break;
+                }
+                continue;
+            }
+            if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
+                break;
+            }
         }
 
-        if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
-            break;
+        if !pending.is_empty() {
+            pending.push('\n');
         }
+        pending.push_str(&line);
 
-        if let Err(e) = execute_script(&mut conn, &mut rt, trimmed).await {
-            eprintln!("error: {e}");
+        // Execute once the accumulated input ends with a semicolon (or is a complete single-line
+        // statement without trailing continuation), matching sqlite3/sqlicon REPL ergonomics.
+        let ready = pending.trim_end().ends_with(';');
+        if ready {
+            let full_sql = std::mem::take(&mut pending);
+            let _ = rl.add_history_entry(full_sql.trim());
+            if let Err(e) = execute_script(&mut conn, &mut rt, &full_sql).await {
+                eprintln!("error: {e}");
+            }
         }
+    }
+
+    if let Some(ref hp) = history_path {
+        if let Some(parent) = hp.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = rl.save_history(hp);
     }
 
     Ok(())

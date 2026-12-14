@@ -1,6 +1,6 @@
 //! Profile store parsing, serialization, and management (~/.config/sqlicon/profiles.conf).
 
-use crate::connection::params::ConnectParams;
+use crate::connection::params::{ConnectParams, SslMode};
 use crate::error::{Error, Result};
 use crate::profile::crypto::{decrypt_profile_secret, encrypt_profile_secret};
 use std::collections::BTreeMap;
@@ -18,6 +18,12 @@ pub struct Profile {
     pub password: Option<String>,
     pub client_locale: Option<String>,
     pub db_locale: Option<String>,
+    /// Optional TLS enable flag (`onsocssl`).
+    pub ssl_enable: Option<bool>,
+    /// Optional TLS peer verification flag (`SSL_VERIFY_PEER`).
+    pub ssl_verify_peer: Option<bool>,
+    /// Optional path to a PEM CA bundle (`SSL_CA_FILE`).
+    pub ssl_ca_file: Option<String>,
     /// Set when a stored `password_enc` field could not be decrypted (e.g.
     /// the profile was copied to another machine, or the key material
     /// changed). Distinguishes "decrypt failed" from "no password stored".
@@ -58,6 +64,18 @@ impl Profile {
         let cl = self.client_locale.as_deref().unwrap_or("en_US.utf8");
         let dl = self.db_locale.as_deref().unwrap_or("en_US.8859-1");
         params = params.locales(cl, dl);
+
+        if self.ssl_enable.unwrap_or(false) {
+            let mode = if self.ssl_verify_peer.unwrap_or(false) {
+                SslMode::EnabledVerifyPeer
+            } else {
+                SslMode::Enabled
+            };
+            params = params.ssl(mode);
+        }
+        if let Some(ref ca) = self.ssl_ca_file {
+            params = params.ssl_ca_file(ca);
+        }
 
         Ok(params)
     }
@@ -164,6 +182,19 @@ impl ProfileStore {
                     }
                     "client_locale" => profile.client_locale = Some(value.to_string()),
                     "db_locale" => profile.db_locale = Some(value.to_string()),
+                    "ssl_enable" => {
+                        profile.ssl_enable = Some(matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        ));
+                    }
+                    "ssl_verify_peer" => {
+                        profile.ssl_verify_peer = Some(matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        ));
+                    }
+                    "ssl_ca_file" => profile.ssl_ca_file = Some(value.to_string()),
                     _ => {}
                 }
             }
@@ -215,15 +246,23 @@ impl ProfileStore {
                 out.push_str(&format!("profile.{name}.user={v}\n"));
             }
             if let Some(ref v) = p.password {
-                if let Ok(enc) = encrypt_profile_secret(v) {
-                    out.push_str(&format!("profile.{name}.password_enc={enc}\n"));
-                }
+                let enc = encrypt_profile_secret(v)?;
+                out.push_str(&format!("profile.{name}.password_enc={enc}\n"));
             }
             if let Some(ref v) = p.client_locale {
                 out.push_str(&format!("profile.{name}.client_locale={v}\n"));
             }
             if let Some(ref v) = p.db_locale {
                 out.push_str(&format!("profile.{name}.db_locale={v}\n"));
+            }
+            if let Some(v) = p.ssl_enable {
+                out.push_str(&format!("profile.{name}.ssl_enable={v}\n"));
+            }
+            if let Some(v) = p.ssl_verify_peer {
+                out.push_str(&format!("profile.{name}.ssl_verify_peer={v}\n"));
+            }
+            if let Some(ref v) = p.ssl_ca_file {
+                out.push_str(&format!("profile.{name}.ssl_ca_file={v}\n"));
             }
         }
 
