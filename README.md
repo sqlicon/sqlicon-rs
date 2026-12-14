@@ -108,8 +108,9 @@ use sqlicon_rs::{ConnectParams, Connection, SslMode};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Via URI: the onsocssl scheme enables TLS. SSL_VERIFY_PEER/SSL_CA_FILE are optional
-    // query parameters; without them the connection is encrypted but not certificate-verified.
+    // Via URI: the onsocssl scheme enables TLS. The server certificate is verified by default
+    // (as in libsqli); SSL_CA_FILE selects the trust anchor and SSL_VERIFY_PEER=0 explicitly
+    // disables verification.
     let uri = "informix+onsocssl://informix:secret@127.0.0.1:9443/stores7?INFORMIXSERVER=ol_iep&SSL_VERIFY_PEER=1&SSL_CA_FILE=/etc/ssl/certs/informix-ca.pem";
     let mut conn = Connection::connect_uri(uri).await?;
     let _ = conn.query("SELECT FIRST 1 1 FROM systables").await?;

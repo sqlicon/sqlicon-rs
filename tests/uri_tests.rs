@@ -74,3 +74,34 @@ fn test_uri_onipcstr_explicit_user() {
     assert_eq!(params.username, "custom_user");
     assert_eq!(params.server, "srv1");
 }
+
+#[test]
+fn test_uri_onsocssl_verifies_peer_by_default() {
+    // libsqli's sqli_connect_uri verifies the peer unless SSL_VERIFY_PEER disables it.
+    let uri = "informix+onsocssl://admin:secret@db-host:9443/db?INFORMIXSERVER=srv";
+    let params = ConnectParams::from_uri(uri).expect("Should parse onsocssl URI");
+    assert!(params.ssl_enable);
+    assert!(params.ssl_verify_peer);
+
+    let empty = ConnectParams::from_uri(&format!("{uri}&SSL_VERIFY_PEER=")).unwrap();
+    assert!(empty.ssl_verify_peer, "an empty value keeps the default");
+}
+
+#[test]
+fn test_uri_onsocssl_verify_peer_can_be_disabled_explicitly() {
+    let base = "informix+onsocssl://admin:secret@db-host:9443/db?INFORMIXSERVER=srv";
+    for off in ["0", "false", "no"] {
+        let params = ConnectParams::from_uri(&format!("{base}&SSL_VERIFY_PEER={off}")).unwrap();
+        assert!(
+            !params.ssl_verify_peer,
+            "SSL_VERIFY_PEER={off} must disable verification"
+        );
+    }
+    for on in ["1", "true", "YES"] {
+        let params = ConnectParams::from_uri(&format!("{base}&SSL_VERIFY_PEER={on}")).unwrap();
+        assert!(
+            params.ssl_verify_peer,
+            "SSL_VERIFY_PEER={on} must enable verification"
+        );
+    }
+}

@@ -219,7 +219,9 @@ impl ConnectParams {
         let mut client_locale = "en_US.utf8".to_string();
         let mut db_locale = "en_US.8859-1".to_string();
         let mut socket_path = String::new();
-        let mut ssl_verify_peer = false;
+        // Peer verification is on unless the URI explicitly disables it, as in libsqli's
+        // `sqli_connect_uri`; an empty `SSL_VERIFY_PEER=` keeps the default.
+        let mut ssl_verify_peer = true;
         let mut ssl_ca_file: Option<String> = None;
 
         if let Some(q) = query_str {
@@ -236,7 +238,7 @@ impl ConnectParams {
                     "CLIENT_LOCALE" => client_locale = v,
                     "DB_LOCALE" => db_locale = v,
                     "SOCKET_PATH" => socket_path = v,
-                    "SSL_VERIFY_PEER" => {
+                    "SSL_VERIFY_PEER" if !v.is_empty() => {
                         ssl_verify_peer = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
                     }
                     "SSL_CA_FILE" => ssl_ca_file = Some(v),
