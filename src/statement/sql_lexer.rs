@@ -51,6 +51,42 @@ pub(crate) fn count_sql_placeholders(sql: &str) -> Result<u16> {
     Ok(count)
 }
 
+/// Leading keywords of statements that only read data and may therefore be replayed by
+/// the retry helpers, matching libsqli's `sqli_sql_is_read_only`.
+const READ_ONLY_LEADING_KEYWORDS: [&str; 6] =
+    ["SELECT", "WITH", "SHOW", "DESCRIBE", "EXPLAIN", "VALUES"];
+
+/// Returns `true` if `sql` starts, after whitespace and comments, with a read-only keyword
+/// (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `VALUES`; case-insensitive).
+///
+/// The retry helpers use this to refuse replaying statements that may already have changed
+/// data. Like libsqli's `sqli_sql_is_read_only` it classifies by leading keyword only;
+/// unlike libsqli it also skips leading `{ ... }` comments.
+pub(crate) fn is_read_only_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i: usize = 0;
+    loop {
+        match bytes.get(i) {
+            Some(b) if b.is_ascii_whitespace() => i = i.saturating_add(1),
+            Some(b'-') if bytes.get(i.saturating_add(1)) == Some(&b'-') => {
+                i = skip_line_comment(bytes, i);
+            }
+            Some(b'/') if bytes.get(i.saturating_add(1)) == Some(&b'*') => {
+                i = skip_block_comment(bytes, i);
+            }
+            Some(b'{') => i = skip_curly_comment(bytes, i),
+            _ => break,
+        }
+    }
+
+    let rest = bytes.get(i..).unwrap_or_default();
+    let keyword_len = rest.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    let keyword = rest.get(..keyword_len).unwrap_or_default();
+    READ_ONLY_LEADING_KEYWORDS
+        .iter()
+        .any(|candidate| keyword.eq_ignore_ascii_case(candidate.as_bytes()))
+}
+
 /// Splits an Informix SQL script into individual statements terminated by `;`, ignoring
 /// semicolons inside quoted strings (`'...'`, `"..."`), Informix comments (`--`, `/* ... */`,
 /// `{ ... }`), and `CREATE [DBA] PROCEDURE/FUNCTION ... END PROCEDURE/FUNCTION` bodies.
@@ -223,6 +259,36 @@ mod tests {
             count_sql_placeholders("SELECT { unterminated ?").unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn classifies_read_only_statements_by_leading_keyword() {
+        for sql in [
+            "SELECT 1",
+            "  select * from t",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "-- note\n/* block */ { curly } SELECT 1",
+            "show tables",
+            "DESCRIBE t",
+            "EXPLAIN SELECT 1",
+            "VALUES (1)",
+        ] {
+            assert!(is_read_only_sql(sql), "{sql:?} must be read-only");
+        }
+        for sql in [
+            "",
+            "   ",
+            "-- only a comment",
+            "INSERT INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "EXECUTE PROCEDURE p()",
+            "SELECTED",
+            "(SELECT 1)",
+            "/* unterminated SELECT 1",
+        ] {
+            assert!(!is_read_only_sql(sql), "{sql:?} must not be read-only");
+        }
     }
 
     #[test]

@@ -18,6 +18,9 @@ pub struct PreparedStatement {
     pub(crate) columns: Vec<ColumnInfo>,
     pub(crate) tuple_size: u16,
     pub(crate) cost: Option<QueryCost>,
+    /// Whether the SQL text starts with a read-only keyword, so the retry helpers may
+    /// replay it (libsqli `sqli_stmt_t::read_only`).
+    pub(crate) read_only: bool,
 }
 
 impl PreparedStatement {
@@ -35,7 +38,21 @@ impl PreparedStatement {
             columns,
             tuple_size: 0,
             cost: None,
+            read_only: false,
         }
+    }
+
+    /// Marks the statement as read-only (replayable by the retry helpers).
+    pub(crate) fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Returns `true` if the statement's SQL text starts with a read-only keyword
+    /// (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `VALUES`). Only such statements are
+    /// replayed by [`Connection::execute_stmt_with_retry`](crate::Connection::execute_stmt_with_retry).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Attaches the server-reported fixed tuple size from `SQ_DESCRIBE`.

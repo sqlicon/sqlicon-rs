@@ -18,13 +18,14 @@ use crate::result::row::Row;
 use crate::statement::insert_cursor::{
     validate_insert_cursor_statement, InsertCursor, InsertFlushResult,
 };
+use crate::statement::sql_lexer::is_read_only_sql;
 use crate::statement::{CallResult, CallStatement, PreparedStatement};
 use crate::transport::SqliStream;
 use crate::types::column_type::ColumnType;
 use bytes::{BufMut, BytesMut};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 /// Local classification of a dispatch outcome, used only to drive
 /// [`Connection::execute_stmt_cancelable`]'s outcome/discard decision -- mirrors the kinds of
@@ -1353,7 +1354,8 @@ impl Connection {
             turn.columns,
         )
         .with_tuple_size(turn.tuple_size)
-        .with_cost(turn.cost))
+        .with_cost(turn.cost)
+        .with_read_only(is_read_only_sql(sql)))
     }
 
     /// Queries the server for input parameter metadata of a prepared statement via
@@ -2255,15 +2257,24 @@ impl Connection {
     /// Executes `sql` as a query, retrying transient retryable errors up to `max_retries`
     /// times with capped exponential backoff (mirrors `sqli_query_with_retry`).
     ///
+    /// Only read-only statements (leading `SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`,
+    /// `VALUES`) are retried; any other statement fails after its first attempt, because a
+    /// failed attempt may already have changed data.
+    ///
     /// # Errors
     /// Returns the last error encountered once retries are exhausted or a non-retryable error occurs.
     pub async fn query_with_retry(&mut self, sql: &str, max_retries: u32) -> Result<QueryResult> {
+        let read_only = is_read_only_sql(sql);
         let mut attempt: u32 = 0;
         loop {
             match self.query(sql).await {
                 Ok(res) => return Ok(res),
                 Err(err) => {
                     if attempt >= max_retries || !self.is_alive() {
+                        return Err(err);
+                    }
+                    if !read_only {
+                        warn!("query retry skipped for non-read-only statement");
                         return Err(err);
                     }
                     let rec = err.retry_recommendation(attempt);
@@ -2280,6 +2291,9 @@ impl Connection {
     /// Executes a prepared statement with `params`, retrying transient retryable errors up to
     /// `max_retries` times with capped exponential backoff (mirrors `sqli_execute_with_retry`).
     ///
+    /// Only statements whose SQL text is read-only ([`PreparedStatement::is_read_only`]) are
+    /// retried; DML and other statements fail after their first attempt.
+    ///
     /// # Errors
     /// Returns the last error encountered once retries are exhausted or a non-retryable error occurs.
     pub async fn execute_stmt_with_retry(
@@ -2294,6 +2308,10 @@ impl Connection {
                 Ok(res) => return Ok(res),
                 Err(err) => {
                     if attempt >= max_retries || !self.is_alive() {
+                        return Err(err);
+                    }
+                    if !stmt.is_read_only() {
+                        warn!("statement retry skipped for non-read-only statement");
                         return Err(err);
                     }
                     let rec = err.retry_recommendation(attempt);
@@ -3880,6 +3898,99 @@ mod protocol_hardening_tests {
         conn.close_statement(3).await.unwrap();
         let _server_io = server_task.await.unwrap();
         assert_eq!(conn.stream.peek_u16(0).await.unwrap(), None);
+    }
+
+    /// Answers every client request (a byte run ending in `SQ_EOT`) with a retryable
+    /// `SQ_ERR` (-908) until the client closes, and returns the raw bytes received.
+    async fn reject_every_request_with_retryable_error(mut server_io: UnixStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = server_io.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                return received;
+            }
+            received.extend_from_slice(&chunk[..n]);
+            if !received.ends_with(&(Opcode::Eot as u16).to_be_bytes()) {
+                continue;
+            }
+            let mut err = BytesMut::new();
+            err.put_u16(Opcode::Err as u16);
+            err.put_i16(-908); // retryable: cannot connect to server
+            err.put_i16(0);
+            err.put_u32(0);
+            err.put_u16(0);
+            err.put_u16(Opcode::Eot as u16);
+            server_io.write_all(&err).await.unwrap();
+        }
+    }
+
+    fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn query_with_retry_does_not_replay_non_read_only_sql() {
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let server_task = tokio::spawn(reject_every_request_with_retryable_error(server_io));
+
+        let sql = "INSERT INTO retry_probe VALUES (1)";
+        let res = conn.query_with_retry(sql, 3).await;
+        assert!(
+            matches!(res, Err(Error::Server { sqlcode: -908, .. })),
+            "got {res:?}"
+        );
+
+        drop(conn);
+        let received = server_task.await.unwrap();
+        assert_eq!(count_occurrences(&received, sql.as_bytes()), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_stmt_with_retry_does_not_replay_non_read_only_statement() {
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let server_task = tokio::spawn(reject_every_request_with_retryable_error(server_io));
+
+        // Statements are not read-only unless prepare classified their SQL text as such.
+        let stmt = PreparedStatement::new(7, STMT_INSERT, 0, Vec::new());
+        assert!(!stmt.is_read_only());
+        let res = conn.execute_stmt_with_retry(&stmt, &[], 3).await;
+        assert!(
+            matches!(res, Err(Error::Server { sqlcode: -908, .. })),
+            "got {res:?}"
+        );
+
+        drop(conn);
+        let received = server_task.await.unwrap();
+        let mut execute = BytesMut::new();
+        execute.put_u16(Opcode::Id as u16);
+        execute.put_u16(7);
+        execute.put_u16(Opcode::Execute as u16);
+        assert_eq!(count_occurrences(&received, &execute), 1);
+    }
+
+    #[tokio::test]
+    async fn query_with_retry_still_replays_read_only_sql() {
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let server_task = tokio::spawn(reject_every_request_with_retryable_error(server_io));
+
+        let sql = "SELECT 1 FROM retry_probe";
+        let res = conn.query_with_retry(sql, 1).await;
+        assert!(
+            matches!(res, Err(Error::Server { sqlcode: -908, .. })),
+            "got {res:?}"
+        );
+
+        drop(conn);
+        let received = server_task.await.unwrap();
+        assert_eq!(count_occurrences(&received, sql.as_bytes()), 2);
     }
 
     #[tokio::test]
