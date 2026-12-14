@@ -1668,17 +1668,10 @@ impl Connection {
         let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
 
-        // Send SQ_ID + SQ_EXECUTE + SQ_EOT
-        let mut exec_pkt = BytesMut::with_capacity(8);
-        exec_pkt.put_u16(Opcode::Id as u16);
-        exec_pkt.put_u16(stmt_id);
-        exec_pkt.put_u16(Opcode::Execute as u16);
-        exec_pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&exec_pkt).await?;
-        self.stream.flush().await?;
-
-        let turn_res = self.dispatch_turn(TurnResult::default()).await;
+        let turn_res = match self.send_execute_group(&stmt, &[]).await {
+            Ok(()) => self.receive_execute_result().await,
+            Err(err) => Err(err),
+        };
         match turn_res {
             Ok(mut turn) => {
                 self.track_transaction_statement(stmt.statement_type());
@@ -1696,6 +1689,90 @@ impl Connection {
                 Err(err)
             }
         }
+    }
+
+    /// Encodes `SQ_ID <id> SQ_BIND <count> <params>` without a terminating `SQ_EOT`.
+    fn encode_bind(
+        &self,
+        stmt: &PreparedStatement,
+        params: &[crate::statement::ParameterValue],
+    ) -> Result<BytesMut> {
+        let param_count = u16::try_from(params.len())
+            .map_err(|_| Error::OutOfRange("parameter count exceeds u16 wire limit".into()))?;
+        let mut pkt = BytesMut::with_capacity(params.len().saturating_mul(16).saturating_add(16));
+        pkt.put_u16(Opcode::Id as u16);
+        pkt.put_u16(stmt.id());
+        pkt.put_u16(Opcode::Bind as u16);
+        pkt.put_u16(param_count);
+        for (i, p) in params.iter().enumerate() {
+            p.encode_bind_entry(&mut pkt, Some(&self.params.db_locale), stmt.param_server_type(i))?;
+        }
+        Ok(pkt)
+    }
+
+    /// Sends the execute group of a non-cursor statement as libsqli does: one group
+    /// `SQ_ID <id> SQ_BIND <params> [SQ_BBIND chunks] SQ_EXECUTE SQ_EOT`, or
+    /// `SQ_ID <id> SQ_EXECUTE SQ_EOT` without parameters. Sending BIND as a group of its own
+    /// draws an extra `SQ_EOT` reply that could end the result turn before `SQ_DONE`.
+    async fn send_execute_group(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[crate::statement::ParameterValue],
+    ) -> Result<()> {
+        if params.is_empty() {
+            let mut head = BytesMut::with_capacity(4);
+            head.put_u16(Opcode::Id as u16);
+            head.put_u16(stmt.id());
+            self.stream.write_all(&head).await?;
+        } else {
+            let bind = self.encode_bind(stmt, params)?;
+            self.stream.write_all(&bind).await?;
+            self.send_legacy_lob_stream(stmt, params).await?;
+        }
+        let mut exec = BytesMut::with_capacity(4);
+        exec.put_u16(Opcode::Execute as u16);
+        exec.put_u16(Opcode::Eot as u16);
+        self.stream.write_all(&exec).await?;
+        self.stream.flush().await
+    }
+
+    /// Reads the reply to an execute group: the turn ends only once `SQ_DONE` (or an error)
+    /// arrived, then optional trailing reply groups are drained (libsqli
+    /// `sqli_stmt_receive_execute_result`).
+    async fn receive_execute_result(&mut self) -> Result<TurnResult> {
+        let turn = self
+            .dispatch_turn(TurnResult {
+                completion: TurnCompletion::AwaitDone,
+                ..TurnResult::default()
+            })
+            .await?;
+        self.drain_pending_turns().await?;
+        Ok(turn)
+    }
+
+    /// Binds parameters for a cursor statement: sends `SQ_ID <id> SQ_BIND <params> SQ_EOT`
+    /// and reads the server's reply before the cursor is opened, as libsqli does, so the
+    /// bind acknowledgement is not mistaken for the OPEN reply.
+    async fn bind_cursor_params(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[crate::statement::ParameterValue],
+    ) -> Result<()> {
+        if params.is_empty() {
+            return Ok(());
+        }
+        let mut bind = self.encode_bind(stmt, params)?;
+        bind.put_u16(Opcode::Eot as u16);
+        self.stream.write_all(&bind).await?;
+        self.stream.flush().await?;
+        self.send_legacy_lob_stream(stmt, params).await?;
+        let _ = self
+            .dispatch_turn(TurnResult {
+                require_eot: true,
+                ..TurnResult::default()
+            })
+            .await?;
+        Ok(())
     }
 
     /// Streams the actual bytes for any parameter bound against a server-declared legacy
@@ -1773,37 +1850,9 @@ impl Connection {
     ) -> Result<ExecuteResult> {
         self.ensure_not_discarded()?;
         self.autobegin_if_needed(stmt.statement_type()).await?;
-        let stmt_id = stmt.id();
 
-        // 1. If parameters are present, send SQ_ID + SQ_BIND + paramCount + params + SQ_EOT
-        if !params.is_empty() {
-            let mut bind_pkt = BytesMut::with_capacity(32 + params.len() * 16);
-            bind_pkt.put_u16(Opcode::Id as u16);
-            bind_pkt.put_u16(stmt_id);
-            bind_pkt.put_u16(Opcode::Bind as u16);
-            bind_pkt.put_u16(params.len() as u16);
-            for (i, p) in params.iter().enumerate() {
-                p.encode_bind_entry(&mut bind_pkt, Some(&self.params.db_locale), stmt.param_server_type(i))?;
-            }
-            bind_pkt.put_u16(Opcode::Eot as u16);
-
-            self.stream.write_all(&bind_pkt).await?;
-            self.stream.flush().await?;
-
-            self.send_legacy_lob_stream(stmt, params).await?;
-        }
-
-        // 2. Send SQ_ID + SQ_EXECUTE + SQ_EOT
-        let mut exec_pkt = BytesMut::with_capacity(8);
-        exec_pkt.put_u16(Opcode::Id as u16);
-        exec_pkt.put_u16(stmt_id);
-        exec_pkt.put_u16(Opcode::Execute as u16);
-        exec_pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&exec_pkt).await?;
-        self.stream.flush().await?;
-
-        let mut turn = self.dispatch_turn(TurnResult::default()).await?;
+        self.send_execute_group(stmt, params).await?;
+        let mut turn = self.receive_execute_result().await?;
         self.track_transaction_statement(stmt.statement_type());
         Ok(ExecuteResult {
             rows_affected: turn.rows_affected,
@@ -1874,22 +1923,7 @@ impl Connection {
         let columns = stmt.columns_unchecked().to_vec();
 
         // 1. If parameters are present, send SQ_ID + SQ_BIND + paramCount + params + SQ_EOT
-        if !params.is_empty() {
-            let mut bind_pkt = BytesMut::with_capacity(32 + params.len() * 16);
-            bind_pkt.put_u16(Opcode::Id as u16);
-            bind_pkt.put_u16(stmt_id);
-            bind_pkt.put_u16(Opcode::Bind as u16);
-            bind_pkt.put_u16(params.len() as u16);
-            for (i, p) in params.iter().enumerate() {
-                p.encode_bind_entry(&mut bind_pkt, Some(&self.params.db_locale), stmt.param_server_type(i))?;
-            }
-            bind_pkt.put_u16(Opcode::Eot as u16);
-
-            self.stream.write_all(&bind_pkt).await?;
-            self.stream.flush().await?;
-
-            self.send_legacy_lob_stream(stmt, params).await?;
-        }
+        self.bind_cursor_params(stmt, params).await?;
 
         // 2. Open cursor
         let curname = b"_ifxc000000000000";
@@ -2104,27 +2138,7 @@ impl Connection {
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
-        if !params.is_empty() {
-            let param_count = u16::try_from(params.len()).map_err(|_| {
-                Error::OutOfRange("parameter count exceeds u16 wire limit".into())
-            })?;
-            let mut bind_pkt = BytesMut::with_capacity(32 + params.len().saturating_mul(16));
-            bind_pkt.put_u16(Opcode::Id as u16);
-            bind_pkt.put_u16(stmt_id);
-            bind_pkt.put_u16(Opcode::Bind as u16);
-            bind_pkt.put_u16(param_count);
-            for (i, p) in params.iter().enumerate() {
-                p.encode_bind_entry(
-                    &mut bind_pkt,
-                    Some(&self.params.db_locale),
-                    stmt.param_server_type(i),
-                )?;
-            }
-            bind_pkt.put_u16(Opcode::Eot as u16);
-            self.stream.write_all(&bind_pkt).await?;
-            self.stream.flush().await?;
-            self.send_legacy_lob_stream(stmt, params).await?;
-        }
+        self.bind_cursor_params(stmt, params).await?;
 
         let curname = b"_ifxc000000000000";
         let cur_len = u16::try_from(curname.len())
@@ -2291,22 +2305,7 @@ impl Connection {
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
-        if !params.is_empty() {
-            let mut bind_pkt = BytesMut::with_capacity(32 + params.len() * 16);
-            bind_pkt.put_u16(Opcode::Id as u16);
-            bind_pkt.put_u16(stmt_id);
-            bind_pkt.put_u16(Opcode::Bind as u16);
-            bind_pkt.put_u16(params.len() as u16);
-            for (i, p) in params.iter().enumerate() {
-                p.encode_bind_entry(&mut bind_pkt, Some(&self.params.db_locale), stmt.param_server_type(i))?;
-            }
-            bind_pkt.put_u16(Opcode::Eot as u16);
-
-            self.stream.write_all(&bind_pkt).await?;
-            self.stream.flush().await?;
-
-            self.send_legacy_lob_stream(stmt, params).await?;
-        }
+        self.bind_cursor_params(stmt, params).await?;
 
         self.open_cursor(stmt_id, true).await?;
         Ok(crate::result::ScrollCursor::new(self, stmt_id, columns))
@@ -2928,21 +2927,18 @@ impl Connection {
                     return Err(e);
                 }
             }
-            bind_pkt.put_u16(Opcode::Eot as u16);
-
+            // No SQ_EOT here: BIND and EXECUTE travel as one group, as in libsqli.
             if let Err(e) = self.stream.write_all(&bind_pkt).await.and(Ok(())) {
-                operation.abort_unregistered();
-                return Err(e);
-            }
-            if let Err(e) = self.stream.flush().await {
                 operation.abort_unregistered();
                 return Err(e);
             }
         }
 
         let mut exec_pkt = BytesMut::with_capacity(8);
-        exec_pkt.put_u16(Opcode::Id as u16);
-        exec_pkt.put_u16(stmt_id);
+        if params.is_empty() {
+            exec_pkt.put_u16(Opcode::Id as u16);
+            exec_pkt.put_u16(stmt_id);
+        }
         exec_pkt.put_u16(Opcode::Execute as u16);
         exec_pkt.put_u16(Opcode::Eot as u16);
 
@@ -2959,7 +2955,12 @@ impl Connection {
         // request already latched while we were sending, fire it now.
         operation.arm();
 
-        let turn_result = self.dispatch_turn(TurnResult::default()).await;
+        let turn_result = self
+            .dispatch_turn(TurnResult {
+                completion: TurnCompletion::AwaitDone,
+                ..TurnResult::default()
+            })
+            .await;
 
         let mut generated_serial = None;
         let (status_ok, sqlcode, kind, message) = match &turn_result {
@@ -4064,6 +4065,92 @@ pub(crate) mod protocol_hardening_tests {
         assert!(caps.named_parameters, "named parameters negotiated");
         assert!(!caps.narrow_tuple, "wide tuples negotiated");
         assert!(caps.has_pam && caps.remove_64k_limit && caps.extended_describe);
+    }
+
+    #[tokio::test]
+    async fn execute_stmt_sends_bind_and_execute_as_one_group() {
+        use crate::statement::ParameterValue;
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let stmt = PreparedStatement::new(9, STMT_INSERT, 1, Vec::new());
+        let params = [ParameterValue::Int(42)];
+
+        let mut expected = conn.encode_bind(&stmt, &params).unwrap();
+        expected.put_u16(Opcode::Execute as u16);
+        expected.put_u16(Opcode::Eot as u16);
+        let expected_len = expected.len();
+
+        let server = tokio::spawn(async move {
+            let mut got = vec![0u8; expected_len];
+            server_io.read_exact(&mut got).await.unwrap();
+            let mut reply = BytesMut::new();
+            put_done_and_eot(&mut reply, 1);
+            server_io.write_all(&reply).await.unwrap();
+            (got, server_io)
+        });
+        let res = conn.execute_stmt(&stmt, &params).await.unwrap();
+        let (got, _server_io) = server.await.unwrap();
+        assert_eq!(got, expected.to_vec(), "BIND must not be a group of its own");
+        assert_eq!(res.rows_affected, 1);
+    }
+
+    #[tokio::test]
+    async fn execute_result_waits_for_done_after_an_early_eot() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.eot_wait_ms = 1;
+        let stmt = PreparedStatement::new(9, STMT_INSERT, 0, Vec::new());
+
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut req = [0u8; 8];
+            server_io.read_exact(&mut req).await.unwrap();
+            // An EOT first, then DONE much later than the EOT wait (slow network).
+            let eot = (Opcode::Eot as u16).to_be_bytes();
+            server_io.write_all(&eot).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let mut reply = BytesMut::new();
+            put_done_and_eot(&mut reply, 1);
+            server_io.write_all(&reply).await.unwrap();
+            server_io
+        });
+        let res = conn.execute_stmt(&stmt, &[]).await.unwrap();
+        let _server_io = server.await.unwrap();
+        assert_eq!(res.rows_affected, 1, "result taken from the early EOT");
+    }
+
+    #[tokio::test]
+    async fn cursor_open_waits_for_the_bind_reply() {
+        use crate::statement::ParameterValue;
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let stmt = PreparedStatement::new(9, STMT_SELECT, 1, Vec::new());
+        let params = [ParameterValue::Int(42)];
+        let mut bind_group = conn.encode_bind(&stmt, &params).unwrap();
+        bind_group.put_u16(Opcode::Eot as u16);
+        let bind_len = bind_group.len();
+
+        let server = tokio::spawn(async move {
+            let mut got = vec![0u8; bind_len];
+            server_io.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, bind_group.to_vec());
+            // Nothing else may arrive before the bind is acknowledged.
+            let mut probe = [0u8; 2];
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(50), server_io.read(&mut probe)).await;
+            assert!(early.is_err(), "client sent OPEN before the bind reply");
+            let eot = (Opcode::Eot as u16).to_be_bytes();
+            server_io.write_all(&eot).await.unwrap();
+            // The OPEN group follows now: SQ_ID <id> SQ_CURNAME ...
+            let mut open_head = [0u8; 6];
+            server_io.read_exact(&mut open_head).await.unwrap();
+            assert_eq!(open_head, [0, 4, 0, 9, 0, Opcode::Curname as u8]);
+            // Ending the conversation makes query_stmt fail; only the order matters here.
+        });
+        let _ = conn.query_stmt(&stmt, &params).await;
+        server.await.unwrap();
     }
 
     #[test]
