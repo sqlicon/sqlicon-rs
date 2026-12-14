@@ -1028,7 +1028,52 @@ fn parse_csv_line(line: &str) -> Vec<String> {
     fields
 }
 
+/// Returns `true` for a simple SQL identifier `[A-Za-z_][A-Za-z0-9_]*`, the only form the
+/// dot commands splice into SQL text (libsqli `is_simple_sql_identifier`). Everything else
+/// is rejected, so a table or column name can never inject SQL.
+fn is_simple_sql_identifier(ident: &str) -> bool {
+    let mut chars = ident.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Prints the libsqli diagnostic for a non-simple identifier argument of `.{cmd}`.
+fn report_invalid_identifier(cmd: &str) {
+    eprintln!("error: .{cmd} expects simple identifier [A-Za-z_][A-Za-z0-9_]*");
+}
+
+/// Returns whether database `db` uses transaction logging. Lookup failures count as
+/// "not logged", as before.
+async fn database_has_logging(conn: &mut Connection, db: &str) -> bool {
+    const LOGGING_SQL: &str = r"
+SELECT
+  is_logging
+FROM
+  sysmaster:sysdatabases
+WHERE
+  name = ?
+";
+    if db.is_empty() {
+        return false;
+    }
+    query(LOGGING_SQL)
+        .bind(db)
+        .fetch_all(conn)
+        .await
+        .ok()
+        .and_then(|r| r.rows.first().and_then(|row| row.get_display_value(0).ok()))
+        .is_some_and(|v| v != "0")
+}
+
 async fn dump_table_inserts(conn: &mut Connection, out: &mut dyn Write, table: &str) -> Result<(), sqlicon_rs::Error> {
+    if !is_simple_sql_identifier(table) {
+        return Err(sqlicon_rs::Error::InvalidArgument(format!(
+            "unsupported table identifier '{table}' (expected [A-Za-z_][A-Za-z0-9_]*)"
+        )));
+    }
     let sql = format!("SELECT * FROM {table}");
     let res = conn.query(&sql).await?;
 
@@ -1365,23 +1410,46 @@ ORDER BY
             }
         }
         ".views" => {
-            let sql = if !arg.is_empty() {
-                format!(
-                    "SELECT t.tabname, v.seqno, v.viewtext \
-                     FROM sysviews v, systables t \
-                     WHERE t.tabid = v.tabid \
-                     AND t.tabname = '{arg}' \
-                     ORDER BY v.seqno"
-                )
+            const ONE_VIEW_SQL: &str = r"
+SELECT
+  t.tabname,
+  v.seqno,
+  v.viewtext
+FROM
+  sysviews v,
+  systables t
+WHERE
+  t.tabid = v.tabid
+  AND t.tabname = ?
+ORDER BY
+  v.seqno
+";
+            const ALL_VIEWS_SQL: &str = r"
+SELECT
+  t.tabname,
+  v.seqno,
+  v.viewtext
+FROM
+  sysviews v,
+  systables t
+WHERE
+  t.tabid = v.tabid
+  AND t.tabid >= 100
+ORDER BY
+  t.tabname,
+  v.seqno
+";
+            let view = arg.split_whitespace().next().unwrap_or("");
+            let res = if view.is_empty() {
+                conn.query(ALL_VIEWS_SQL).await
+            } else if is_simple_sql_identifier(view) {
+                query(ONE_VIEW_SQL).bind(view).fetch_all(conn).await
             } else {
-                "SELECT t.tabname, v.seqno, v.viewtext \
-                 FROM sysviews v, systables t \
-                 WHERE t.tabid = v.tabid \
-                 AND t.tabid >= 100 \
-                 ORDER BY t.tabname, v.seqno".into()
+                report_invalid_identifier("views");
+                return Ok(false);
             };
 
-            match conn.query(&sql).await {
+            match res {
                 Ok(res) => {
                     let mut writer = match rt.get_writer() {
                         Ok(w) => w,
@@ -1420,27 +1488,41 @@ ORDER BY
             }
         }
         ".constraints" => {
-            if arg.is_empty() {
+            let table = arg.split_whitespace().next().unwrap_or("");
+            if table.is_empty() {
                 eprintln!("error: .constraints requires table name");
+            } else if !is_simple_sql_identifier(table) {
+                report_invalid_identifier("constraints");
             } else {
-                let sql = format!(
-                    "SELECT sc.constrname, \
-                     CASE sc.constrtype \
-                       WHEN 'P' THEN 'PRIMARY KEY' \
-                       WHEN 'R' THEN 'FOREIGN KEY' \
-                       WHEN 'U' THEN 'UNIQUE' \
-                       WHEN 'C' THEN 'CHECK' \
-                       WHEN 'N' THEN 'NOT NULL' \
-                       ELSE 'OTHER' END AS kind, \
-                     sc.idxname, rt.tabname AS ref_table, sr.updrule, sr.delrule \
-                     FROM sysconstraints sc, systables t, OUTER sysreferences sr, OUTER systables rt \
-                     WHERE t.tabid = sc.tabid \
-                     AND sr.constrid = sc.constrid \
-                     AND rt.tabid = sr.ptabid \
-                     AND t.tabname = '{arg}' \
-                     ORDER BY sc.constrname"
-                );
-                match conn.query(&sql).await {
+                const CONSTRAINTS_SQL: &str = r"
+SELECT
+  sc.constrname,
+  CASE sc.constrtype
+    WHEN 'P' THEN 'PRIMARY KEY'
+    WHEN 'R' THEN 'FOREIGN KEY'
+    WHEN 'U' THEN 'UNIQUE'
+    WHEN 'C' THEN 'CHECK'
+    WHEN 'N' THEN 'NOT NULL'
+    ELSE 'OTHER'
+  END AS kind,
+  sc.idxname,
+  rt.tabname AS ref_table,
+  sr.updrule,
+  sr.delrule
+FROM
+  sysconstraints sc,
+  systables t,
+  OUTER sysreferences sr,
+  OUTER systables rt
+WHERE
+  t.tabid = sc.tabid
+  AND sr.constrid = sc.constrid
+  AND rt.tabid = sr.ptabid
+  AND t.tabname = ?
+ORDER BY
+  sc.constrname
+";
+                match query(CONSTRAINTS_SQL).bind(table).fetch_all(conn).await {
                     Ok(res) => {
                         let mut writer = match rt.get_writer() {
                             Ok(w) => w,
@@ -1456,6 +1538,11 @@ ORDER BY
             }
         }
         ".dump" => {
+            let dump_table = arg.split_whitespace().next().unwrap_or("");
+            if !dump_table.is_empty() && !is_simple_sql_identifier(dump_table) {
+                report_invalid_identifier("dump");
+                return Ok(false);
+            }
             let mut writer = match rt.get_writer() {
                 Ok(w) => w,
                 Err(e) => {
@@ -1465,21 +1552,13 @@ ORDER BY
             };
 
             let cur_db = conn.params().database.clone().unwrap_or_default();
-            let has_logging = if !cur_db.is_empty() {
-                let check_sql = format!("SELECT is_logging FROM sysmaster:sysdatabases WHERE name = '{cur_db}'");
-                conn.query(&check_sql).await.ok()
-                    .and_then(|r| r.rows.first().and_then(|row| row.get_display_value(0).ok()))
-                    .map(|v| v != "0")
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            let has_logging = database_has_logging(conn, &cur_db).await;
 
-            if !arg.is_empty() {
+            if !dump_table.is_empty() {
                 if has_logging {
                     writeln!(writer, "BEGIN WORK;")?;
                 }
-                if let Err(e) = dump_table_inserts(conn, &mut *writer, arg).await {
+                if let Err(e) = dump_table_inserts(conn, &mut *writer, dump_table).await {
                     eprintln!("error: .dump failed: {e}");
                     if has_logging {
                         writeln!(writer, "ROLLBACK WORK;")?;
@@ -1523,6 +1602,8 @@ ORDER BY
 
             if file_path.is_empty() || table_name.is_empty() {
                 eprintln!("usage: .import <file.csv> <table>");
+            } else if !is_simple_sql_identifier(table_name) {
+                report_invalid_identifier("import");
             } else if !Path::new(file_path).exists() {
                 eprintln!("error: .import cannot open file '{file_path}'");
             } else {
@@ -1533,18 +1614,16 @@ ORDER BY
                             let headers = parse_csv_line(header_line);
                             if headers.is_empty() {
                                 eprintln!("error: .import CSV header is empty");
+                            } else if let Some(bad) =
+                                headers.iter().find(|h| !is_simple_sql_identifier(h))
+                            {
+                                eprintln!(
+                                    "error: .import CSV header column '{bad}' is not a simple identifier [A-Za-z_][A-Za-z0-9_]*"
+                                );
                             } else {
                                 let col_list = headers.join(", ");
                                 let cur_db = conn.params().database.clone().unwrap_or_default();
-                                let has_logging = if !cur_db.is_empty() {
-                                    let check_sql = format!("SELECT is_logging FROM sysmaster:sysdatabases WHERE name = '{cur_db}'");
-                                    conn.query(&check_sql).await.ok()
-                                        .and_then(|r| r.rows.first().and_then(|row| row.get_display_value(0).ok()))
-                                        .map(|v| v != "0")
-                                        .unwrap_or(false)
-                                } else {
-                                    false
-                                };
+                                let has_logging = database_has_logging(conn, &cur_db).await;
 
                                 let in_txn = if has_logging { conn.begin().await.is_ok() } else { false };
                                 let mut row_count = 0;
@@ -2000,4 +2079,28 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_identifier_matches_libsqli_rule() {
+        for ok in ["customer", "_tmp", "T1", "a_b_9"] {
+            assert!(is_simple_sql_identifier(ok), "{ok} should be accepted");
+        }
+        for bad in [
+            "",
+            "1abc",
+            "x' OR '1'='1",
+            "t; DROP TABLE customer",
+            "owner.tab",
+            "\"quoted\"",
+            "tab--",
+            "täb",
+        ] {
+            assert!(!is_simple_sql_identifier(bad), "{bad:?} must be rejected");
+        }
+    }
 }
