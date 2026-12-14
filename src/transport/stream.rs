@@ -156,7 +156,9 @@ async fn flush_stream(stream: &mut InnerStream) -> std::io::Result<()> {
     }
 }
 
-fn env_bool(name: &str) -> bool {
+/// Reads a boolean environment variable the way libsqli's `parse_bool_env` does:
+/// `1`, `true`, `yes` or `on` (case-insensitive) are true, anything else is false.
+pub(crate) fn env_bool(name: &str) -> bool {
     std::env::var(name)
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false)

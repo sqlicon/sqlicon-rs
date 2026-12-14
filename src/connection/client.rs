@@ -22,7 +22,7 @@ use crate::statement::insert_cursor::{
 use crate::statement::sql_lexer::is_read_only_sql;
 use crate::statement::{CallResult, CallStatement, PreparedStatement};
 use crate::transport::SqliStream;
-use crate::transport::stream::resolve_io_timeout;
+use crate::transport::stream::{env_bool, resolve_io_timeout};
 use crate::types::column_type::ColumnType;
 use bytes::{BufMut, BytesMut};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -79,6 +79,11 @@ fn merge_protocol_capabilities(
         ..protocols
     }
 }
+
+/// Enables strict protocol mode at connect time, as libsqli's `SQLI_STRICT_PROTOCOL`.
+const STRICT_PROTOCOL_ENV: &str = "SQLI_STRICT_PROTOCOL";
+/// `SQ_REASSOC`: reassociation notice without payload; libsqli logs and ignores it.
+const SQ_REASSOC: u16 = 86;
 
 /// How long to wait for the `SQ_EOT` that closes an error turn (libsqli `sqli_receive_error`).
 const SQ_ERR_EOT_WAIT_MS: u64 = 50;
@@ -536,7 +541,7 @@ impl Connection {
                 in_batch: false,
                 cursor_holdability: CursorHoldability::CloseAtCommit,
                 trim_trailing_spaces: true,
-                strict_protocol: false,
+                strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
                 eot_wait_ms: eot_wait_ms_from_env(),
                 lo_create_fphandle: 0,
                 lo_create_dbname: String::new(),
@@ -570,7 +575,7 @@ impl Connection {
             in_batch: false,
             cursor_holdability: CursorHoldability::CloseAtCommit,
             trim_trailing_spaces: true,
-            strict_protocol: false,
+            strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
             eot_wait_ms: eot_wait_ms_from_env(),
             lo_create_fphandle: 0,
             lo_create_dbname: String::new(),
@@ -608,7 +613,10 @@ impl Connection {
         self.strict_protocol
     }
 
-    /// Configures strict protocol validation (mirrors `sqli_set_strict_protocol`).
+    /// Configures strict protocol validation (mirrors `sqli_set_strict_protocol`). When
+    /// enabled, an unknown opcode in a server reply fails the request with
+    /// [`Error::Protocol`]; when disabled (the default unless `SQLI_STRICT_PROTOCOL` is set),
+    /// it is logged and skipped, as in libsqli.
     pub fn set_strict_protocol(&mut self, enabled: bool) {
         self.strict_protocol = enabled;
     }
@@ -1357,8 +1365,16 @@ impl Connection {
                     );
                     turn.generated_keys_rows.push(row);
                 }
+                SQ_REASSOC => {
+                    debug!("dispatch: SQ_REASSOC ignored");
+                }
                 other => {
-                    return Err(Error::Protocol(format!("Unhandled opcode: {other}")));
+                    // libsqli: an unknown opcode is fatal only in strict mode; otherwise it
+                    // is logged and dispatch goes on with the next message.
+                    if self.strict_protocol {
+                        return Err(Error::Protocol(format!("Unhandled opcode: {other}")));
+                    }
+                    warn!("dispatch: unknown opcode {other} (0x{other:04x}) ignored");
                 }
             }
         }
@@ -4255,6 +4271,36 @@ pub(crate) mod protocol_hardening_tests {
         assert!(turn.put_error.is_some());
         assert!(turn.saw_eot);
         assert_eq!(conn.stream.read_u16().await.unwrap(), 0x7777);
+    }
+
+    /// Feeds `opcode` followed by `SQ_DONE` + `SQ_EOT` to one turn.
+    async fn turn_with_leading_opcode(strict: bool, opcode: u16) -> Result<TurnResult> {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.set_strict_protocol(strict);
+        let mut wire = BytesMut::new();
+        wire.put_u16(opcode);
+        put_done_and_eot(&mut wire, 1);
+        server_io.write_all(&wire).await.unwrap();
+        conn.dispatch_turn(TurnResult::default()).await
+    }
+
+    #[tokio::test]
+    async fn sq_reassoc_is_ignored_like_libsqli() {
+        for strict in [false, true] {
+            let turn = turn_with_leading_opcode(strict, SQ_REASSOC).await.unwrap();
+            assert!(turn.saw_done, "strict={strict}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_opcode_is_fatal_only_in_strict_mode() {
+        let turn = turn_with_leading_opcode(false, 500).await.unwrap();
+        assert!(turn.saw_done);
+        assert_eq!(turn.rows_affected, 1);
+
+        let err = turn_with_leading_opcode(true, 500).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
     }
 
     #[test]
