@@ -11,8 +11,12 @@ use crate::error::{Error, Result};
 use crate::protocol::constants::*;
 use crate::protocol::opcodes::Opcode;
 use crate::result::column::ColumnInfo;
+use crate::result::descriptor::DescriptorSnapshot;
 use crate::result::resultset::{ExecuteResult, QueryCost, QueryResult};
 use crate::result::row::Row;
+use crate::statement::insert_cursor::{
+    validate_insert_cursor_statement, InsertCursor, InsertFlushResult,
+};
 use crate::statement::{CallResult, CallStatement, PreparedStatement};
 use crate::transport::SqliStream;
 use crate::types::column_type::ColumnType;
@@ -55,6 +59,7 @@ const LEGACY_MAX_FETCH_BUF_SIZE: u32 = 32_767;
 pub struct TurnResult {
     pub statement_type: u16,
     pub statement_id: u16,
+    pub tuple_size: u16,
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<Row>,
     pub rows_affected: i64,
@@ -64,11 +69,30 @@ pub struct TurnResult {
     pub saw_describe: bool,
     pub saw_eot: bool,
     pub require_eot: bool,
+    pub saw_insert_error: bool,
     /// Optimizer cost estimate reported via `SQ_COST` (opcode 55), if received.
     pub cost: Option<QueryCost>,
     /// Generated SERIAL/SERIAL8/BIGSERIAL id, from the DONE `errd1` field or
     /// a trailing SQ_INSERTDONE (opcode 94) payload.
     pub generated_serial: Option<i64>,
+    /// Input parameter descriptor returned by `SQ_IDESCRIBE` (opcode 125).
+    pub input_descriptor: Option<DescriptorSnapshot>,
+    /// Multi-column server-generated keys metadata/rows (`SQ_SGKDESCRIBE` / `SQ_SGKTUPLE`).
+    pub generated_keys_columns: Option<Vec<ColumnInfo>>,
+    pub generated_keys_rows: Vec<Row>,
+    /// Server error captured on `SQ_PUTERROR` (opcode 18) when `capture_put_error` is set.
+    pub capture_put_error: bool,
+    pub put_error: Option<Error>,
+}
+
+impl TurnResult {
+    /// Builds the buffered generated-keys [`QueryResult`] if `SQ_SGKDESCRIBE` was received.
+    pub(crate) fn take_generated_keys(&mut self) -> Option<QueryResult> {
+        let cols = self.generated_keys_columns.take()?;
+        let rows = std::mem::take(&mut self.generated_keys_rows);
+        let count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        Some(QueryResult::new(cols, rows, count, None, 0))
+    }
 }
 
 /// Decodes the 10-byte Informix INT8 wire format used by SQ_INSERTDONE's
@@ -115,6 +139,7 @@ pub fn is_likely_opcode(v: u16) -> bool {
         | 13 // SQLI_SQ_ERR
         | 14 // SQLI_SQ_TUPLE
         | 15 // SQLI_SQ_DONE
+        | 18 // SQLI_SQ_PUTERROR
         | 35 // SQLI_SQ_BEGIN
         | 19 // SQLI_SQ_RET_TYPE
         | 22 // SQLI_SQ_NDESCRIBE
@@ -127,6 +152,9 @@ pub fn is_likely_opcode(v: u16) -> bool {
         | 81 // SQLI_SQ_INFO
         | 94 // SQLI_SQ_INSERTDONE
         | 99 // SQLI_SQ_XACTSTAT
+        | 125 // SQLI_SQ_IDESCRIBE
+        | 135 // SQLI_SQ_SGKDESCRIBE
+        | 136 // SQLI_SQ_SGKTUPLE
     )
 }
 
@@ -665,6 +693,200 @@ impl Connection {
         Ok(())
     }
 
+    async fn read_describe_payload(&mut self) -> Result<(u16, u16, u16, Vec<ColumnInfo>)> {
+        let statement_type = self.stream.read_u16().await?;
+        let statement_id = self.stream.read_u16().await?;
+        let _cost_raw = self.stream.read_u32().await?;
+        let tuple_size = self.stream.read_u16().await?;
+        let field_count = usize::from(self.stream.read_u16().await?);
+
+        let names_length = if self.capabilities.extended_describe {
+            usize::try_from(self.stream.read_u32().await?)
+                .map_err(|_| Error::Protocol("DESCRIBE names_length exceeds usize".into()))?
+        } else {
+            usize::from(self.stream.read_u16().await?)
+        };
+
+        let mut fields_meta = Vec::with_capacity(field_count);
+        for _ in 0..field_count {
+            let field_idx = i32::from_be_bytes(self.stream.read_u32().await?.to_be_bytes());
+            let tuple_offset = self.stream.read_u32().await?;
+            let type_raw = self.stream.read_u16().await?;
+
+            let (encoded_len, extended_type, type_owner, type_name) =
+                if !self.capabilities.extended_describe {
+                    let len = u32::from(self.stream.read_u16().await?);
+                    (len, None, None, None)
+                } else {
+                    let extended_info = self.stream.read_u32().await?;
+                    let o_len = usize::from(self.stream.read_u16().await?);
+                    let t_owner = if o_len > 0 {
+                        let bytes = self.stream.read_bytes(o_len).await?;
+                        Some(String::from_utf8_lossy(&bytes).to_string())
+                    } else {
+                        None
+                    };
+                    if o_len % 2 != 0 {
+                        self.stream.drain(1).await?;
+                    }
+                    let n_len = usize::from(self.stream.read_u16().await?);
+                    let t_name = if n_len > 0 {
+                        let bytes = self.stream.read_bytes(n_len).await?;
+                        Some(String::from_utf8_lossy(&bytes).to_string())
+                    } else {
+                        None
+                    };
+                    if n_len % 2 != 0 {
+                        self.stream.drain(1).await?;
+                    }
+                    let _reference = self.stream.read_u16().await?;
+                    let _alignment = self.stream.read_u16().await?;
+                    let _source_type = self.stream.read_u32().await?;
+                    let len = self.stream.read_u32().await?;
+                    (len, Some(extended_info), t_owner, t_name)
+                };
+
+            fields_meta.push((
+                field_idx,
+                tuple_offset,
+                type_raw,
+                encoded_len,
+                extended_type,
+                type_owner,
+                type_name,
+            ));
+        }
+
+        let names_buf = if names_length > 0 {
+            self.stream.read_bytes(names_length).await?
+        } else {
+            BytesMut::new()
+        };
+        if names_length % 2 != 0 {
+            self.stream.drain(1).await?;
+        }
+
+        let mut columns = Vec::with_capacity(field_count);
+        let mut name_offset = 0;
+        for (field_idx, tuple_offset, type_raw, encoded_len, extended_type, type_owner, type_name) in
+            fields_meta
+        {
+            let col_name = if name_offset < names_buf.len() {
+                let start = name_offset;
+                let end = names_buf[start..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| start + p)
+                    .unwrap_or(names_buf.len());
+                let n = String::from_utf8_lossy(&names_buf[start..end]).to_string();
+                name_offset = (end + 1).min(names_buf.len());
+                n
+            } else {
+                format!("col_{field_idx}")
+            };
+
+            let col_type = match extended_type {
+                Some(10) => ColumnType::Blob,
+                Some(11) => ColumnType::Clob,
+                Some(1) => ColumnType::LVarChar,
+                Some(5) => ColumnType::Bool,
+                _ => ColumnType::from_raw(type_raw).unwrap_or(ColumnType::Char),
+            };
+
+            let mut col_info = ColumnInfo::new(
+                col_name,
+                col_type,
+                type_raw,
+                encoded_len,
+                tuple_offset,
+                field_idx,
+            );
+            if let Some(owner) = type_owner {
+                col_info = col_info.with_type_owner(owner);
+            }
+            if let Some(tn) = type_name {
+                col_info = col_info.with_type_name(tn);
+            }
+            columns.push(col_info);
+        }
+
+        Ok((statement_type, statement_id, tuple_size, columns))
+    }
+
+    async fn read_input_describe_payload(&mut self) -> Result<DescriptorSnapshot> {
+        let count = self.stream.read_u16().await?;
+        if count > u16::try_from(i16::MAX).unwrap_or(32_767) {
+            return Err(Error::OutOfRange(format!(
+                "SQ_IDESCRIBE field count {count} exceeds limit"
+            )));
+        }
+        let mut flags: u16 = 0;
+        if count != 0 && self.capabilities.named_parameters {
+            flags = self.stream.read_u16().await?;
+            if (flags & 1) != 0 {
+                let _argument_count = self.stream.read_u16().await?;
+            }
+        }
+
+        let field_count = usize::from(count);
+        let mut columns = Vec::with_capacity(field_count);
+        for idx in 0..field_count {
+            let name = if (flags & 1) != 0 {
+                let mut arg_flags = [0u8; 1];
+                self.stream.read_exact(&mut arg_flags).await?;
+                self.read_str().await?
+            } else {
+                String::new()
+            };
+            let type_raw = self.stream.read_u16().await?;
+            let extended_info = self.stream.read_u32().await?;
+            let o_len = usize::from(self.stream.read_u16().await?);
+            let type_owner = if o_len > 0 {
+                let bytes = self.stream.read_bytes(o_len).await?;
+                Some(String::from_utf8_lossy(&bytes).to_string())
+            } else {
+                None
+            };
+            if o_len % 2 != 0 {
+                self.stream.drain(1).await?;
+            }
+            let n_len = usize::from(self.stream.read_u16().await?);
+            let type_name = if n_len > 0 {
+                let bytes = self.stream.read_bytes(n_len).await?;
+                Some(String::from_utf8_lossy(&bytes).to_string())
+            } else {
+                None
+            };
+            if n_len % 2 != 0 {
+                self.stream.drain(1).await?;
+            }
+            let _reference = self.stream.read_u16().await?;
+            let _alignment = self.stream.read_u16().await?;
+            let _source_type = self.stream.read_u32().await?;
+            let encoded_len = self.stream.read_u32().await?;
+
+            let col_type = match extended_info {
+                10 => ColumnType::Blob,
+                11 => ColumnType::Clob,
+                1 => ColumnType::LVarChar,
+                5 => ColumnType::Bool,
+                _ => ColumnType::from_raw(type_raw).unwrap_or(ColumnType::Char),
+            };
+            let field_idx = i32::try_from(idx + 1).unwrap_or(i32::MAX);
+            let mut col_info =
+                ColumnInfo::new(name, col_type, type_raw, encoded_len, 0, field_idx);
+            if let Some(owner) = type_owner {
+                col_info = col_info.with_type_owner(owner);
+            }
+            if let Some(tn) = type_name {
+                col_info = col_info.with_type_name(tn);
+            }
+            columns.push(col_info);
+        }
+
+        Ok(DescriptorSnapshot::from_columns(&columns, 0, true))
+    }
+
     pub async fn drain_pending_turns(&mut self) -> Result<()> {
         for _ in 0..8 {
             // Non-blocking poll (0ms): inspect only already-available optional response groups
@@ -709,99 +931,13 @@ impl Connection {
                 }
                 8 => {
                     // SQ_DESCRIBE
+                    let (stmt_type, stmt_id, tuple_size, columns) =
+                        self.read_describe_payload().await?;
                     turn.saw_describe = true;
-                    turn.statement_type = self.stream.read_u16().await?;
-                    turn.statement_id = self.stream.read_u16().await?;
-                    let _cost_raw = self.stream.read_u32().await?;
-                    let _tuple_size = self.stream.read_u16().await?;
-                    let field_count = self.stream.read_u16().await? as usize;
-
-                    let names_length = if self.capabilities.extended_describe {
-                        self.stream.read_u32().await? as usize
-                    } else {
-                        self.stream.read_u16().await? as usize
-                    };
-
-                    let mut fields_meta = Vec::with_capacity(field_count);
-                    for _ in 0..field_count {
-                        let field_idx = self.stream.read_u32().await? as i32;
-                        let tuple_offset = self.stream.read_u32().await?;
-                        let type_raw = self.stream.read_u16().await?;
-
-                        let (encoded_len, extended_type, type_name) = if !self.capabilities.extended_describe {
-                            let len = self.stream.read_u16().await? as u32;
-                            (len, None, None)
-                        } else {
-                            let extended_info = self.stream.read_u32().await?;
-                            let o_len = self.stream.read_u16().await? as usize;
-                            if o_len > 0 { self.stream.drain(o_len).await?; }
-                            if o_len % 2 != 0 { self.stream.drain(1).await?; }
-                            let n_len = self.stream.read_u16().await? as usize;
-                            let t_name = if n_len > 0 {
-                                let bytes = self.stream.read_bytes(n_len).await?;
-                                Some(String::from_utf8_lossy(&bytes).to_string())
-                            } else {
-                                None
-                            };
-                            if n_len % 2 != 0 { self.stream.drain(1).await?; }
-                            let _reference = self.stream.read_u16().await?;
-                            let _alignment = self.stream.read_u16().await?;
-                            let _source_type = self.stream.read_u32().await?;
-                            let len = self.stream.read_u32().await?;
-                            (len, Some(extended_info), t_name)
-                        };
-
-                        fields_meta.push((field_idx, tuple_offset, type_raw, encoded_len, extended_type, type_name));
-                    }
-
-                    let names_buf = if names_length > 0 {
-                        self.stream.read_bytes(names_length).await?
-                    } else {
-                        BytesMut::new()
-                    };
-                    if names_length % 2 != 0 {
-                        self.stream.drain(1).await?;
-                    }
-
-                    turn.columns.clear();
-                    let mut name_offset = 0;
-                    for (field_idx, tuple_offset, type_raw, encoded_len, extended_type, type_name) in fields_meta {
-                        let col_name = if name_offset < names_buf.len() {
-                            let start = name_offset;
-                            let end = names_buf[start..]
-                                .iter()
-                                .position(|&b| b == 0)
-                                .map(|p| start + p)
-                                .unwrap_or(names_buf.len());
-                            let n = String::from_utf8_lossy(&names_buf[start..end]).to_string();
-                            name_offset = (end + 1).min(names_buf.len());
-                            n
-                        } else {
-                            format!("col_{field_idx}")
-                        };
-
-                        // Map extended types (e.g. extended_info 10 = BLOB, 11 = CLOB, 1 = LVARCHAR, 5 = BOOL)
-                        let col_type = match extended_type {
-                            Some(10) => ColumnType::Blob,
-                            Some(11) => ColumnType::Clob,
-                            Some(1) => ColumnType::LVarChar,
-                            Some(5) => ColumnType::Bool,
-                            _ => ColumnType::from_raw(type_raw).unwrap_or(ColumnType::Char),
-                        };
-
-                        let mut col_info = ColumnInfo::new(
-                            col_name,
-                            col_type,
-                            type_raw,
-                            encoded_len,
-                            tuple_offset,
-                            field_idx,
-                        );
-                        if let Some(tn) = type_name {
-                            col_info = col_info.with_type_name(tn);
-                        }
-                        turn.columns.push(col_info);
-                    }
+                    turn.statement_type = stmt_type;
+                    turn.statement_id = stmt_id;
+                    turn.tuple_size = tuple_size;
+                    turn.columns = columns;
                 }
                 10 | 11 => {
                     // SQ_CLOSE, SQ_RELEASE
@@ -898,6 +1034,20 @@ impl Connection {
                         eof = true;
                     }
                 }
+                18 => {
+                    // SQ_PUTERROR: 4-byte BE rows inserted count followed by standard SQ_ERR payload.
+                    let inserted = self.stream.read_u32().await?;
+                    turn.rows_affected = i64::from(inserted);
+                    turn.saw_insert_error = true;
+                    let err = self.read_sq_err().await?;
+                    if turn.capture_put_error {
+                        turn.put_error = Some(err);
+                        turn.saw_eot = true;
+                        eof = true;
+                    } else {
+                        return Err(err);
+                    }
+                }
                 25 => {
                     // SQ_TUPID
                     let _tupid = self.stream.read_u32().await?;
@@ -937,6 +1087,38 @@ impl Connection {
                     // SQ_XACTSTAT
                     self.stream.drain(6).await?;
                 }
+                125 => {
+                    // SQ_IDESCRIBE (server input parameter descriptor)
+                    turn.input_descriptor = Some(self.read_input_describe_payload().await?);
+                }
+                135 => {
+                    // SQ_SGKDESCRIBE (server generated keys descriptor)
+                    let (_stmt_type, _stmt_id, _tuple_size, cols) =
+                        self.read_describe_payload().await?;
+                    turn.generated_keys_columns = Some(cols);
+                    turn.generated_keys_rows.clear();
+                }
+                136 => {
+                    // SQ_SGKTUPLE (server generated keys tuple)
+                    let Some(cols) = turn.generated_keys_columns.as_ref() else {
+                        return Err(Error::Protocol(
+                            "received SQ_SGKTUPLE before SQ_SGKDESCRIBE".into(),
+                        ));
+                    };
+                    let _warn = self.stream.read_u16().await?;
+                    let tuple_size = usize::try_from(self.stream.read_u32().await?)
+                        .map_err(|_| Error::Protocol("SQ_SGKTUPLE size exceeds usize".into()))?;
+                    let tuple_bytes = self.stream.read_bytes(tuple_size).await?;
+                    if tuple_size % 2 != 0 {
+                        self.stream.drain(1).await?;
+                    }
+                    let row = Row::with_locale(
+                        tuple_bytes.to_vec(),
+                        cols.clone(),
+                        Some(self.params.db_locale.clone()),
+                    );
+                    turn.generated_keys_rows.push(row);
+                }
                 other => {
                     return Err(Error::Protocol(format!("Unhandled opcode: {other}")));
                 }
@@ -955,30 +1137,63 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::Server`] if syntax error, missing table, or permission denied occurs.
     pub async fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
+        self.prepare_internal(sql, false).await
+    }
+
+    /// Prepares an SQL statement and requests all server-generated key columns
+    /// (`SQ_SGKPREPARE` mode 1, mirroring `libsqli`'s `sqli_prepare_generated_keys`).
+    ///
+    /// When the prepared statement is executed via [`execute_stmt`](Self::execute_stmt),
+    /// any generated keys returned by the server (`SQ_SGKDESCRIBE`/`SQ_SGKTUPLE`) are
+    /// attached to [`ExecuteResult::generated_keys`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Server`] or [`Error::Protocol`] if preparation fails.
+    pub async fn prepare_generated_keys(&mut self, sql: &str) -> Result<PreparedStatement> {
+        self.prepare_internal(sql, true).await
+    }
+
+    async fn prepare_internal(
+        &mut self,
+        sql: &str,
+        request_generated_keys: bool,
+    ) -> Result<PreparedStatement> {
         self.ensure_not_discarded()?;
         self.drain_pending_turns().await?;
 
         let qmarks = crate::statement::sql_lexer::count_sql_placeholders(sql)?;
-        let sql_bytes = crate::types::charset::encode_string_to_db(sql, Some(&self.params.db_locale))?;
+        let sql_bytes =
+            crate::types::charset::encode_string_to_db(sql, Some(&self.params.db_locale))?;
 
-        let mut pkt = BytesMut::with_capacity(16 + sql_bytes.len());
+        let mut pkt = BytesMut::with_capacity(20 + sql_bytes.len());
         pkt.put_u16(Opcode::Prepare as u16); // 2
         pkt.put_u16(qmarks);
 
         if self.capabilities.remove_64k_limit {
-            pkt.put_u32(sql_bytes.len() as u32);
+            let len32 = u32::try_from(sql_bytes.len())
+                .map_err(|_| Error::OutOfRange("SQL statement exceeds 4 GiB wire limit".into()))?;
+            pkt.put_u32(len32);
         } else {
-            pkt.put_u16(sql_bytes.len() as u16);
+            let len16 = u16::try_from(sql_bytes.len()).map_err(|_| {
+                Error::OutOfRange("SQL statement exceeds 64 KiB wire limit".into())
+            })?;
+            pkt.put_u16(len16);
         }
         pkt.put_slice(&sql_bytes);
         if sql_bytes.len() % 2 != 0 {
             pkt.put_u8(0); // Pad
         }
 
+        if request_generated_keys {
+            // Mode 1 requests all server-generated columns (mirrors libsqli sqli_send_prepare_keys).
+            pkt.put_u16(Opcode::SgkPrepare as u16); // 134
+            pkt.put_u16(1);
+        }
+
         // Chained tail: SQ_NDESCRIBE + SQ_WANTDONE + SQ_EOT
         pkt.put_u16(Opcode::Ndescribe as u16); // 22
-        pkt.put_u16(Opcode::Wantdone as u16);   // 49
-        pkt.put_u16(Opcode::Eot as u16);        // 12
+        pkt.put_u16(Opcode::Wantdone as u16); // 49
+        pkt.put_u16(Opcode::Eot as u16); // 12
 
         self.stream.write_all(&pkt).await?;
         self.stream.flush().await?;
@@ -999,7 +1214,220 @@ impl Connection {
             usize::from(qmarks),
             turn.columns,
         )
+        .with_tuple_size(turn.tuple_size)
         .with_cost(turn.cost))
+    }
+
+    /// Queries the server for input parameter metadata of a prepared statement via
+    /// `SQ_CIDESCRIBE` (`DESCRIBE INPUT`, mirroring `libsqli`'s `sqli_stmt_describe_parameters`).
+    ///
+    /// Unlike [`PreparedStatement::param_types`], this works for both DML and `SELECT`
+    /// statements containing `?` placeholders.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidState`] if the connection is not ready or was discarded.
+    /// - [`Error::Protocol`] if the server did not return `SQ_IDESCRIBE` or `SQ_EOT`
+    ///   (discarding the connection if the response was unsynchronized).
+    pub async fn describe_parameters(
+        &mut self,
+        stmt: &PreparedStatement,
+    ) -> Result<DescriptorSnapshot> {
+        self.ensure_not_discarded()?;
+        if !self.is_alive() {
+            return Err(Error::InvalidState(
+                "connection is not ready for parameter description".into(),
+            ));
+        }
+
+        let mut req = BytesMut::with_capacity(10);
+        req.put_u16(Opcode::Id as u16);
+        req.put_u16(stmt.id());
+        req.put_u16(Opcode::CiDescribe as u16); // 124
+        req.put_u16(Opcode::Wantdone as u16); // 49
+        req.put_u16(Opcode::Eot as u16); // 12
+
+        if let Err(err) = self.stream.write_all(&req).await {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(err);
+        }
+        if let Err(err) = self.stream.flush().await {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(err);
+        }
+
+        let mut initial_turn = TurnResult::default();
+        initial_turn.require_eot = true;
+        let turn = match self.dispatch_turn(initial_turn).await {
+            Ok(t) => t,
+            Err(err) => {
+                // Only discard on non-server errors where the wire stream may be unsynchronized.
+                if !matches!(err, Error::Server { .. }) {
+                    self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+        };
+
+        if !turn.saw_eot {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(Error::Protocol(
+                "input parameter description did not reach EOT".into(),
+            ));
+        }
+
+        turn.input_descriptor.ok_or_else(|| {
+            Error::Protocol("server did not return input parameter metadata".into())
+        })
+    }
+
+    /// Opens a buffered fixed-row `INSERT` cursor (`SQ_PUT`, opcode 17) mirroring `libsqli`'s
+    /// `sqli_insert_cursor_open`.
+    ///
+    /// Supports positional `INTEGER`, `SMALLINT`, `CHAR`, and `NULL` parameters up to
+    /// `buffer_bytes` (capped at [`crate::MAX_INSERT_BUFFER_BYTES`]).
+    ///
+    /// # Errors
+    /// - [`Error::InvalidArgument`] / [`Error::OutOfRange`] if `buffer_bytes` is invalid.
+    /// - [`Error::Unsupported`] if the statement is not a fixed-row `INSERT` with supported types.
+    /// - [`Error::Protocol`] / [`Error::Io`] / [`Error::Server`] on server or wire errors.
+    pub async fn open_insert_cursor<'a>(
+        &'a mut self,
+        sql: &str,
+        buffer_bytes: usize,
+    ) -> Result<InsertCursor<'a>> {
+        self.ensure_not_discarded()?;
+        let stmt = self.prepare(sql).await?;
+        let row_size = match validate_insert_cursor_statement(&stmt, buffer_bytes) {
+            Ok(sz) => sz,
+            Err(err) => {
+                // Best-effort release of the prepared statement handle before returning validation error.
+                let _ = self.close_statement(stmt.id()).await;
+                return Err(err);
+            }
+        };
+
+        let stmt_id = stmt.id();
+        let curname = b"_ifxc000000000000";
+        let cur_len = u16::try_from(curname.len())
+            .map_err(|_| Error::OutOfRange("cursor name exceeds u16 wire limit".into()))?;
+        let mut open_pkt = BytesMut::with_capacity(32);
+        open_pkt.put_u16(Opcode::Id as u16);
+        open_pkt.put_u16(stmt_id);
+        open_pkt.put_u16(Opcode::Curname as u16);
+        open_pkt.put_u16(cur_len);
+        open_pkt.put_slice(curname);
+        if curname.len() % 2 != 0 {
+            open_pkt.put_u8(0);
+        }
+        open_pkt.put_u16(Opcode::Open as u16);
+        open_pkt.put_u16(Opcode::Eot as u16);
+
+        if let Err(err) = self.stream.write_all(&open_pkt).await {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(err);
+        }
+        if let Err(err) = self.stream.flush().await {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(err);
+        }
+
+        let mut initial_turn = TurnResult::default();
+        initial_turn.require_eot = true;
+        let turn = match self.dispatch_turn(initial_turn).await {
+            Ok(t) => t,
+            Err(err) => {
+                if !matches!(err, Error::Server { .. }) {
+                    self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+                } else {
+                    // Best-effort release after server open failure.
+                    let _ = self.close_statement(stmt_id).await;
+                }
+                return Err(err);
+            }
+        };
+
+        if !turn.saw_eot {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(Error::Protocol(
+                "insert cursor OPEN did not reach EOT".into(),
+            ));
+        }
+
+        Ok(InsertCursor::new(self, stmt, buffer_bytes, row_size))
+    }
+
+    pub(crate) async fn flush_insert_cursor(
+        &mut self,
+        stmt_id: u16,
+        row_size: usize,
+        row_count: usize,
+        payload: &[u8],
+    ) -> Result<InsertFlushResult> {
+        let size_u16 = u16::try_from(row_size)
+            .map_err(|_| Error::OutOfRange("insert row_size exceeds u16".into()))?;
+        let count_u16 = u16::try_from(row_count)
+            .map_err(|_| Error::OutOfRange("insert row_count exceeds u16".into()))?;
+
+        let mut pkt = BytesMut::with_capacity(16 + payload.len());
+        pkt.put_u16(Opcode::Id as u16);
+        pkt.put_u16(stmt_id);
+        pkt.put_u16(Opcode::Put as u16); // 17
+        if !self.capabilities.narrow_tuple {
+            pkt.put_u16(0);
+        }
+        pkt.put_u16(size_u16);
+        pkt.put_u16(count_u16);
+        pkt.put_slice(payload);
+        if payload.len() % 2 != 0 {
+            pkt.put_u8(0);
+        }
+        pkt.put_u16(Opcode::Eot as u16);
+
+        if let Err(err) = self.stream.write_all(&pkt).await {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(err);
+        }
+        if let Err(err) = self.stream.flush().await {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(err);
+        }
+
+        let mut initial_turn = TurnResult::default();
+        initial_turn.require_eot = true;
+        initial_turn.capture_put_error = true;
+        let turn = match self.dispatch_turn(initial_turn).await {
+            Ok(t) => t,
+            Err(err) => {
+                if !matches!(err, Error::Server { .. }) {
+                    self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+                }
+                return Err(err);
+            }
+        };
+
+        let rows_known = turn.saw_done || turn.saw_insert_error;
+        let rows_inserted = turn.rows_affected;
+        let submitted_i64 = i64::try_from(row_count).unwrap_or(i64::MAX);
+        if !turn.saw_eot || (rows_known && (rows_inserted < 0 || rows_inserted > submitted_i64)) {
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(Error::Protocol(
+                "unsynchronized or invalid SQ_PUT flush response".into(),
+            ));
+        }
+        if let Some(put_err) = turn.put_error {
+            return Err(put_err);
+        }
+        if !rows_known {
+            return Err(Error::Protocol(
+                "SQ_PUT flush response omitted SQ_DONE row count".into(),
+            ));
+        }
+
+        Ok(InsertFlushResult {
+            submitted: row_count,
+            rows_inserted,
+            rows_known: true,
+        })
     }
 
     /// Executes a non-query DDL or DML statement (INSERT, UPDATE, DELETE, CREATE, DROP, etc.)
@@ -1033,11 +1461,12 @@ impl Connection {
 
         let turn_res = self.dispatch_turn(TurnResult::default()).await;
         match turn_res {
-            Ok(turn) => {
+            Ok(mut turn) => {
                 self.close_statement(stmt_id).await?;
                 Ok(ExecuteResult {
                     rows_affected: turn.rows_affected,
                     generated_serial: turn.generated_serial,
+                    generated_keys: turn.take_generated_keys(),
                 })
             }
             Err(err) => {
@@ -1153,10 +1582,11 @@ impl Connection {
         self.stream.write_all(&exec_pkt).await?;
         self.stream.flush().await?;
 
-        let turn = self.dispatch_turn(TurnResult::default()).await?;
+        let mut turn = self.dispatch_turn(TurnResult::default()).await?;
         Ok(ExecuteResult {
             rows_affected: turn.rows_affected,
             generated_serial: turn.generated_serial,
+            generated_keys: turn.take_generated_keys(),
         })
     }
 
@@ -2965,5 +3395,177 @@ mod protocol_hardening_tests {
         assert!(matches!(res, Err(Error::Protocol(_))));
         assert!(conn.is_discarded());
         assert!(!conn.is_alive());
+    }
+
+    #[tokio::test]
+    async fn describe_parameters_parses_sq_idescribe_snapshot() {
+        use tokio::io::AsyncReadExt;
+
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let stmt = PreparedStatement::new(7, STMT_SELECT, 1, Vec::new());
+
+        let server_task = tokio::spawn(async move {
+            let mut req = [0u8; 10];
+            server_io.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [0, 4, 0, 7, 0, 124, 0, 49, 0, 12]);
+
+            // Reply: SQ_IDESCRIBE(125) with 1 DECIMAL(10,2) field + SQ_EOT(12).
+            let mut reply = BytesMut::new();
+            reply.put_u16(Opcode::IDescribe as u16);
+            reply.put_u16(1); // count = 1
+            reply.put_u16(5); // type_raw = SQLI_TYPE_DECIMAL
+            reply.put_u32(0); // extended_info
+            reply.put_u16(8); // owner len = 8 ("informix")
+            reply.put_slice(b"informix");
+            reply.put_u16(7); // type name len = 7 ("decimal" + 1 pad byte)
+            reply.put_slice(b"decimal");
+            reply.put_u8(0);
+            reply.put_u16(0); // reference
+            reply.put_u16(0); // alignment
+            reply.put_u32(0); // source_type
+            reply.put_u32(u32::from((10u16 << 8) | 2u16)); // DECIMAL(10, 2)
+            reply.put_u16(Opcode::Eot as u16);
+
+            server_io.write_all(&reply).await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        let desc = conn.describe_parameters(&stmt).await.unwrap();
+        server_task.await.unwrap();
+
+        assert!(desc.is_input_parameters());
+        assert_eq!(desc.len(), 1);
+        let f = desc.field(0).unwrap();
+        assert_eq!(f.col_type(), ColumnType::Decimal);
+        assert_eq!(f.type_owner(), Some("informix"));
+        assert_eq!(f.type_name(), Some("decimal"));
+        assert_eq!(f.precision().unwrap(), 10);
+        assert_eq!(f.scale().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn generated_keys_describe_and_tuple_populate_execute_result() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let stmt = PreparedStatement::new(3, 6, 0, Vec::new());
+
+        let server_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut req = [0u8; 8];
+            server_io.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [0, 4, 0, 3, 0, 7, 0, 12]);
+
+            // Reply: SQ_SGKDESCRIBE(135) with 1 INT column "id" + SQ_SGKTUPLE(136) value 99 + SQ_DONE + SQ_EOT
+            let mut reply = BytesMut::new();
+            reply.put_u16(Opcode::SgkDescribe as u16);
+            reply.put_u16(2); // stmt_type
+            reply.put_u16(0); // stmt_id
+            reply.put_u32(0); // cost
+            reply.put_u16(4); // tuple_size
+            reply.put_u16(1); // field_count
+            reply.put_u16(3); // names_length ("id\0", non-extended describe)
+            reply.put_u32(1); // field_idx
+            reply.put_u32(0); // tuple_offset
+            reply.put_u16(2); // SQLI_TYPE_INT
+            reply.put_u16(4); // encoded_len
+            reply.put_slice(b"id\0");
+            reply.put_u8(0); // pad odd names_length
+
+            reply.put_u16(Opcode::SgkTuple as u16);
+            reply.put_u16(0); // warn
+            reply.put_u32(4); // tuple_size
+            reply.put_i32(99); // generated key value = 99
+
+            reply.put_u16(Opcode::Done as u16);
+            reply.put_u16(0); // warnings
+            reply.put_i32(1); // rows_affected
+            reply.put_i32(0); // row_id
+            reply.put_u32(99); // errd1
+            reply.put_u16(Opcode::Eot as u16);
+
+            server_io.write_all(&reply).await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        let exec_res = conn.execute_stmt(&stmt, &[]).await.unwrap();
+        server_task.await.unwrap();
+
+        assert_eq!(exec_res.rows_affected, 1);
+        assert_eq!(exec_res.generated_serial, Some(99));
+        let gk = exec_res.generated_keys.expect("expected generated_keys result");
+        assert_eq!(gk.columns.len(), 1);
+        assert_eq!(gk.columns[0].name, "id");
+        assert_eq!(gk.rows.len(), 1);
+        assert_eq!(gk.rows[0].get_i32(0).unwrap(), Some(99));
+    }
+
+    #[tokio::test]
+    async fn insert_cursor_encodes_and_flushes_fixed_rows() {
+        use crate::statement::ParameterValue;
+        use tokio::io::AsyncReadExt;
+
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.capabilities.narrow_tuple = false;
+
+        let cols = vec![
+            ColumnInfo::new("id", ColumnType::Int, 0, 4, 0, 1),
+            ColumnInfo::new("code", ColumnType::SmallInt, 0, 2, 4, 2),
+            ColumnInfo::new("tag", ColumnType::Char, 0, 4, 6, 3),
+        ];
+        let stmt = PreparedStatement::new(5, 6, 3, cols).with_tuple_size(10);
+        let mut cursor = InsertCursor::new(&mut conn, stmt, 64, 10);
+
+        cursor
+            .put(&[
+                ParameterValue::Int(42),
+                ParameterValue::Int(7),
+                ParameterValue::String("ab".into()),
+            ])
+            .unwrap();
+        cursor
+            .put(&[
+                ParameterValue::Null,
+                ParameterValue::Null,
+                ParameterValue::Null,
+            ])
+            .unwrap();
+        assert_eq!(cursor.buffered_rows(), 2);
+
+        let server_task = tokio::spawn(async move {
+            // Header: SQ_ID(5) + SQ_PUT(17) + 0x0000 (!narrow_tuple) + row_size(10) + count(2) = 12 bytes
+            // Payload: 2 * 10 = 20 bytes + SQ_EOT(2) = 34 bytes total
+            let mut req = [0u8; 34];
+            server_io.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[0..12], &[0, 4, 0, 5, 0, 17, 0, 0, 0, 10, 0, 2]);
+            // Row 1: 42 (BE i32), 7 (BE i16), "ab  "
+            assert_eq!(&req[12..16], &42i32.to_be_bytes());
+            assert_eq!(&req[16..18], &7i16.to_be_bytes());
+            assert_eq!(&req[18..22], b"ab  ");
+            // Row 2: NULL int (0x80000000), NULL smallint (0x8000), NULL char (\0 + 3 spaces)
+            assert_eq!(&req[22..26], &0x8000_0000u32.to_be_bytes());
+            assert_eq!(&req[26..28], &0x8000u16.to_be_bytes());
+            assert_eq!(&req[28..32], b"\0   ");
+            assert_eq!(&req[32..34], &[0, 12]); // SQ_EOT
+
+            let mut reply = BytesMut::new();
+            reply.put_u16(Opcode::Done as u16);
+            reply.put_u16(0); // warnings
+            reply.put_i32(2); // rows_affected = 2
+            reply.put_i32(0); // row_id
+            reply.put_u32(0); // errd1
+            reply.put_u16(Opcode::Eot as u16);
+            server_io.write_all(&reply).await.unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        let summary = cursor.flush().await.unwrap();
+        server_task.await.unwrap();
+
+        assert_eq!(summary.submitted, 2);
+        assert_eq!(summary.rows_inserted, 2);
+        assert!(summary.rows_known);
+        assert_eq!(cursor.buffered_rows(), 0);
     }
 }

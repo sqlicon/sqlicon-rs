@@ -1,6 +1,7 @@
 //! Informix Query Result Set container.
 
 use crate::result::column::ColumnInfo;
+use crate::result::descriptor::DescriptorSnapshot;
 use crate::result::row::Row;
 
 /// Optimizer cost estimate reported by the server via `SQ_COST` (opcode 55).
@@ -73,6 +74,11 @@ impl QueryResult {
     pub fn iter(&self) -> std::slice::Iter<'_, Row> {
         self.rows.iter()
     }
+
+    /// Returns an immutable, thread-safe [`DescriptorSnapshot`] of this result set's columns.
+    pub fn descriptor(&self) -> DescriptorSnapshot {
+        DescriptorSnapshot::from_columns(&self.columns, 0, false)
+    }
 }
 
 /// Outcome of a non-row-returning statement execution
@@ -84,12 +90,15 @@ impl QueryResult {
 /// immediately (it gets overwritten by the next operation) -- the generated serial now
 /// travels with the result it belongs to, the same way [`QueryResult::generated_serial`]
 /// already does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecuteResult {
     /// Number of rows affected.
     pub rows_affected: i64,
     /// Auto-generated `SERIAL`, `SERIAL8`, or `BIGSERIAL` key value, if applicable.
     pub generated_serial: Option<i64>,
+    /// Multi-column server-generated keys result set, populated when the statement was
+    /// prepared via [`Connection::prepare_generated_keys`](crate::Connection::prepare_generated_keys).
+    pub generated_keys: Option<QueryResult>,
 }
 
 impl IntoIterator for QueryResult {

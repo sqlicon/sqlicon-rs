@@ -17,6 +17,8 @@ pub struct ColumnInfo {
     pub col_start_pos: u32,
     /// 1-based index of the field in the SELECT projection.
     pub field_index: i32,
+    /// Extended user-defined or distinct type owner (e.g. `informix`), if reported by the server.
+    pub type_owner: Option<String>,
     /// Extended user-defined or distinct type name (e.g. `VARCHAR`, `BLOB`, `UDT`).
     pub type_name: Option<String>,
 }
@@ -38,8 +40,15 @@ impl ColumnInfo {
             encoded_length,
             col_start_pos,
             field_index,
+            type_owner: None,
             type_name: None,
         }
+    }
+
+    /// Attaches an extended type owner to the column descriptor.
+    pub fn with_type_owner(mut self, owner: impl Into<String>) -> Self {
+        self.type_owner = Some(owner.into());
+        self
     }
 
     /// Attaches an extended type name to the column descriptor.

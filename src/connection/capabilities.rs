@@ -14,21 +14,29 @@ pub struct ServerCapabilities {
     pub float_to_dec: bool,
     pub read_only: bool,
     pub remove_64k_limit: bool,
+    pub narrow_tuple: bool,
+    pub named_parameters: bool,
 }
 
 impl ServerCapabilities {
     pub fn parse_protocols(protocols: &[u8]) -> Self {
-        let mut caps = Self::default();
-        if protocols.len() >= 6 {
-            caps.has_pam = (protocols[5] & 0x08) != 0;
+        let mut caps = Self {
+            narrow_tuple: protocols.get(3).is_none_or(|&b| (b & 0x04) == 0),
+            ..Self::default()
+        };
+        if let Some(&b) = protocols.get(5) {
+            caps.has_pam = (b & 0x08) != 0;
         }
-        if protocols.len() >= 8 {
-            caps.remove_64k_limit = (protocols[7] & 0x02) != 0;
-            caps.extended_describe = (protocols[7] & 0x01) != 0;
+        if let Some(&b) = protocols.get(6) {
+            caps.named_parameters = (b & 0x08) != 0;
         }
-        if protocols.len() >= 9 {
-            caps.large_tuple_mode = (protocols[8] & 0x04) != 0;
-            caps.long_row_id = (protocols[8] & 0x02) != 0;
+        if let Some(&b) = protocols.get(7) {
+            caps.remove_64k_limit = (b & 0x02) != 0;
+            caps.extended_describe = (b & 0x01) != 0;
+        }
+        if let Some(&b) = protocols.get(8) {
+            caps.large_tuple_mode = (b & 0x04) != 0;
+            caps.long_row_id = (b & 0x02) != 0;
         }
         caps
     }

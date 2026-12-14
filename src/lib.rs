@@ -77,8 +77,14 @@ pub use connection::{
 pub use error::{lookup_error_message, Error, Result, Status};
 pub use profile::{Profile, ProfileStore};
 pub use protocol::{Opcode, SlHeader};
-pub use result::{ColumnInfo, ExecuteResult, QueryCost, QueryResult, Row, RowStream, ScrollCursor};
-pub use statement::{query, CallResult, CallStatement, ParamMode, ParameterValue, PreparedStatement, Query};
+pub use result::{
+    ColumnInfo, DescriptorField, DescriptorSnapshot, ExecuteResult, QueryCost, QueryResult, Row,
+    RowStream, ScrollCursor,
+};
+pub use statement::{
+    query, CallResult, CallStatement, InsertCursor, InsertFlushResult, ParamMode, ParameterValue,
+    PreparedStatement, Query, MAX_INSERT_BUFFER_BYTES,
+};
 pub use transport::SqliStream;
 pub use types::{ColumnType, Date, DateTime, Decimal, Interval};
 

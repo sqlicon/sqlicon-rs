@@ -2,6 +2,7 @@
 
 use crate::protocol::constants::{STMT_SELECT, STMT_SELECT_RETURNING};
 use crate::result::column::ColumnInfo;
+use crate::result::descriptor::DescriptorSnapshot;
 use crate::result::QueryCost;
 use crate::types::column_type::ColumnType;
 
@@ -15,6 +16,7 @@ pub struct PreparedStatement {
     pub(crate) statement_type: u16,
     pub(crate) parameter_count: usize,
     pub(crate) columns: Vec<ColumnInfo>,
+    pub(crate) tuple_size: u16,
     pub(crate) cost: Option<QueryCost>,
 }
 
@@ -31,8 +33,26 @@ impl PreparedStatement {
             statement_type,
             parameter_count,
             columns,
+            tuple_size: 0,
             cost: None,
         }
+    }
+
+    /// Attaches the server-reported fixed tuple size from `SQ_DESCRIBE`.
+    pub(crate) fn with_tuple_size(mut self, tuple_size: u16) -> Self {
+        self.tuple_size = tuple_size;
+        self
+    }
+
+    /// Returns the server-reported fixed tuple size from `SQ_DESCRIBE`.
+    pub fn tuple_size(&self) -> u16 {
+        self.tuple_size
+    }
+
+    /// Returns an immutable, thread-safe [`DescriptorSnapshot`] of this statement's
+    /// `SQ_DESCRIBE` fields.
+    pub fn descriptor(&self) -> DescriptorSnapshot {
+        DescriptorSnapshot::from_columns(&self.columns, self.tuple_size, false)
     }
 
     /// Attaches the optimizer cost reported by `SQ_COST` during `PREPARE`.
