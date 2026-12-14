@@ -233,3 +233,55 @@ async fn test_live_autobegin_gating_and_sql_text_tracking() {
         .await
         .expect("drop");
 }
+/// An open transaction keeps the connection usable: an insert cursor works inside one
+/// (before, `put` refused because the connection was not "alive").
+#[tokio::test]
+async fn test_live_insert_cursor_inside_transaction() {
+    let host = std::env::var("INFORMIX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let params = ConnectParams::new(&host, "9089", "ol_iep")
+        .database("sqli_log_test")
+        .credentials("admin", "admin")
+        .locales("de_DE.1252", "de_DE.1252");
+    let mut conn = match Connection::connect(params).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Skipping live insert cursor test: cannot connect to engine ({e})");
+            return;
+        }
+    };
+    let tbl = format!("test_inscur_{}", std::process::id());
+    let _ = conn.execute(&format!("DROP TABLE {tbl}")).await;
+    conn.execute(&format!("CREATE TABLE {tbl} (id INT)"))
+        .await
+        .expect("create table");
+
+    conn.begin().await.expect("begin");
+    assert!(
+        conn.is_alive(),
+        "open transaction must keep the connection alive"
+    );
+    {
+        let mut cursor = conn
+            .open_insert_cursor(&format!("INSERT INTO {tbl} VALUES (?)"), 4096)
+            .await
+            .expect("open insert cursor");
+        for id in 1..=3 {
+            cursor
+                .put(&[ParameterValue::Int(id)])
+                .expect("put inside transaction");
+        }
+        cursor.flush().await.expect("flush");
+        cursor.close().await.expect("close");
+    }
+    conn.commit().await.expect("commit");
+
+    let rows = conn
+        .query(&format!("SELECT COUNT(*) FROM {tbl}"))
+        .await
+        .expect("count");
+    let count = rows.rows[0].get_display_value(0).unwrap();
+    assert_eq!(count, "3");
+    conn.execute(&format!("DROP TABLE {tbl}"))
+        .await
+        .expect("drop");
+}

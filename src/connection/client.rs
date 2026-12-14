@@ -682,11 +682,16 @@ impl Connection {
         Ok(())
     }
 
-    /// Returns `true` if the connection is in [`ConnectionState::Ready`], has not been
-    /// permanently discarded after a cancellation or protocol error, and no I/O operation
-    /// on it has timed out.
+    /// Returns `true` if the connection is usable: it is [`ConnectionState::Ready`] or
+    /// [`ConnectionState::InTransaction`] (an open transaction does not make a connection
+    /// unusable, as in libsqli where it stays `READY`), has not been permanently discarded
+    /// after a cancellation or protocol error, and no I/O operation on it has timed out.
     pub fn is_alive(&self) -> bool {
-        self.state == ConnectionState::Ready && !self.is_discarded() && !self.stream.is_poisoned()
+        matches!(
+            self.state,
+            ConnectionState::Ready | ConnectionState::InTransaction
+        ) && !self.is_discarded()
+            && !self.stream.is_poisoned()
     }
 
     async fn read_str(&mut self) -> Result<String> {
@@ -3767,6 +3772,23 @@ mod protocol_hardening_tests {
         conn.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
         assert!(conn.is_discarded());
         assert!(!conn.is_alive());
+    }
+
+    #[tokio::test]
+    async fn connection_with_open_transaction_stays_alive() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        // The server acknowledges SQ_BEGIN with SQ_EOT.
+        let eot = (Opcode::Eot as u16).to_be_bytes();
+        server_io.write_all(&eot).await.unwrap();
+        conn.begin().await.unwrap();
+
+        assert_eq!(conn.state(), ConnectionState::InTransaction);
+        assert!(
+            conn.is_alive(),
+            "an open transaction must not make the connection unusable"
+        );
     }
 
     #[tokio::test]
