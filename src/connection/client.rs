@@ -3733,12 +3733,12 @@ mod generated_serial_tests {
 }
 
 #[cfg(all(test, unix))]
-mod protocol_hardening_tests {
+pub(crate) mod protocol_hardening_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
 
-    fn make_mock_connection(
+    pub(crate) fn make_mock_connection(
         client_stream: UnixStream,
         params: ConnectParams,
         remove_64k_limit: bool,

@@ -11,6 +11,7 @@ use tokio::sync::Semaphore;
 use crate::connection::client::Connection;
 use crate::connection::params::ConnectParams;
 use crate::error::{Error, Result};
+use tracing::warn;
 
 /// Configuration options for [`ConnectionPool`].
 #[derive(Debug, Clone)]
@@ -167,9 +168,9 @@ impl ConnectionPool {
                         continue; // Discard expired connection and loop for next
                     }
 
-                    // Check health if test_on_borrow is enabled
-                    if self.inner.options.test_on_borrow && idle.conn.ping().await.is_err() {
-                        continue; // Discard broken connection and loop
+                    let test_on_borrow = self.inner.options.test_on_borrow;
+                    if !prepare_for_reuse(&mut idle.conn, test_on_borrow).await {
+                        continue; // Discard the connection and try the next one.
                     }
 
                     return Ok(PooledConnection {
@@ -224,6 +225,26 @@ impl std::ops::DerefMut for PooledConnection {
     }
 }
 
+/// Makes an idle connection safe to hand to the next borrower; returns `false` if it must be
+/// discarded instead.
+///
+/// With `test_on_borrow` the connection is pinged first. A transaction still open from the
+/// previous borrower (or opened by the ping in manual-commit mode) is rolled back, so the
+/// next borrower never inherits uncommitted work or its locks. `Drop` cannot do this itself
+/// because it cannot perform network I/O.
+async fn prepare_for_reuse(conn: &mut Connection, test_on_borrow: bool) -> bool {
+    if test_on_borrow && conn.ping().await.is_err() {
+        return false;
+    }
+    if conn.in_transaction()
+        && let Err(err) = conn.rollback().await
+    {
+        warn!("discarding pooled connection: rollback of open transaction failed: {err}");
+        return false;
+    }
+    true
+}
+
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         // The connection must be back in `idle_queue` *before* `_permit` is released
@@ -242,5 +263,62 @@ impl Drop for PooledConnection {
                 });
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::connection::client::protocol_hardening_tests::make_mock_connection;
+    use crate::protocol::opcodes::Opcode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn reuse_rolls_back_a_transaction_left_open() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let eot = (Opcode::Eot as u16).to_be_bytes();
+        server_io.write_all(&eot).await.unwrap(); // reply to SQ_BEGIN
+        conn.begin().await.unwrap();
+        let mut begin_req = [0u8; 4];
+        server_io.read_exact(&mut begin_req).await.unwrap();
+
+        server_io.write_all(&eot).await.unwrap(); // reply to SQ_RBWORK
+        assert!(prepare_for_reuse(&mut conn, false).await);
+
+        let mut rollback_req = [0u8; 6];
+        let read = server_io.read_exact(&mut rollback_req);
+        tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("no SQ_RBWORK request was sent")
+            .unwrap();
+        assert_eq!(
+            rollback_req,
+            [0, Opcode::Eot as u8, 0, Opcode::Rbwork as u8, 0, 0]
+        );
+        assert!(!conn.in_transaction());
+    }
+
+    #[tokio::test]
+    async fn reuse_discards_a_connection_whose_rollback_fails() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let eot = (Opcode::Eot as u16).to_be_bytes();
+        server_io.write_all(&eot).await.unwrap(); // reply to SQ_BEGIN
+        conn.begin().await.unwrap();
+
+        drop(server_io); // The server goes away before the rollback.
+        assert!(!prepare_for_reuse(&mut conn, false).await);
+    }
+
+    #[tokio::test]
+    async fn reuse_leaves_a_connection_without_transaction_untouched() {
+        let (client_io, _server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        // No server reply is scripted: any request would fail the test with an I/O error.
+        assert!(prepare_for_reuse(&mut conn, false).await);
     }
 }

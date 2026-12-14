@@ -97,3 +97,51 @@ async fn test_live_connection_pool_never_exceeds_max_connections() {
 
     assert!(pool.idle_count().await <= MAX_CONNECTIONS);
 }
+/// A transaction left open by one borrower is rolled back before the connection is handed
+/// out again: the next borrower sees no transaction and none of the uncommitted work.
+#[tokio::test]
+async fn test_live_pool_rolls_back_transaction_left_open() {
+    let params = ConnectParams::new("127.0.0.1", "9089", "ol_iep")
+        .database("sqli_log_test")
+        .credentials("admin", "admin")
+        .locales("de_DE.1252", "de_DE.1252");
+    let Ok(mut setup) = sqlicon_rs::Connection::connect(params.clone()).await else {
+        return; // Skip if engine is not reachable
+    };
+    let tbl = format!("test_pool_txn_{}", std::process::id());
+    let _ = setup.execute(&format!("DROP TABLE {tbl}")).await;
+    setup
+        .execute(&format!("CREATE TABLE {tbl} (id INT)"))
+        .await
+        .expect("create table");
+
+    let options = PoolOptions::default().max_connections(1);
+    let pool = ConnectionPool::with_options(params, options)
+        .await
+        .expect("pool initialization failed");
+    {
+        let mut conn = pool.acquire().await.expect("first acquire");
+        conn.begin().await.expect("begin");
+        conn.execute(&format!("INSERT INTO {tbl} VALUES (1)"))
+            .await
+            .expect("insert");
+        // Dropped here with the transaction still open.
+    }
+    {
+        let mut conn = pool.acquire().await.expect("second acquire");
+        assert!(
+            !conn.in_transaction(),
+            "transaction leaked to the next borrower"
+        );
+        let rows = conn
+            .query(&format!("SELECT COUNT(*) FROM {tbl}"))
+            .await
+            .expect("count");
+        let count = rows.rows[0].get_display_value(0).unwrap();
+        assert_eq!(count, "0", "uncommitted insert must have been rolled back");
+    }
+    setup
+        .execute(&format!("DROP TABLE {tbl}"))
+        .await
+        .expect("drop");
+}
