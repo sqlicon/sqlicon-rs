@@ -631,14 +631,17 @@ mod tests {
         assert_eq!(connect_budget(false, multi, io), multi);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn read_from_silent_peer_times_out_and_poisons_the_stream() {
-        // The peer stays connected but never sends anything.
+        // The peer stays connected but never sends anything. The clock is paused, so the
+        // full default budget elapses virtually and the test does not wait for it.
         let (client_io, _silent_peer) = UnixStream::pair().unwrap();
         let mut stream = SqliStream::from_unix_stream(client_io);
-        stream.set_io_timeout_for_test(Duration::from_millis(20));
+        assert_eq!(stream.io_timeout(), DEFAULT_IO_TIMEOUT);
 
+        let started = tokio::time::Instant::now();
         let err = stream.read_u16().await.unwrap_err();
+        assert_eq!(started.elapsed(), DEFAULT_IO_TIMEOUT);
         assert!(
             matches!(&err, Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut),
             "got {err:?}"
@@ -660,7 +663,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn data_arriving_within_the_budget_is_read_normally() {
         let (client_io, mut peer) = UnixStream::pair().unwrap();
         let mut stream = SqliStream::from_unix_stream(client_io);
