@@ -1214,8 +1214,12 @@ impl Connection {
                     turn.cost = Some(self.handle_cost().await?);
                 }
                 56 => {
-                    // SQ_EXIT
-                    return Err(Error::Protocol("Server sent SQ_EXIT".into()));
+                    // SQ_EXIT: the server ends the session. libsqli reports this as
+                    // SQLI_IO_ERROR (a lost connection), not as a protocol violation.
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "server ended the session (SQ_EXIT)",
+                    )));
                 }
                 81 => {
                     // SQ_INFO
@@ -3848,6 +3852,23 @@ mod protocol_hardening_tests {
         let turn = conn.dispatch_turn(TurnResult::default()).await.unwrap();
         assert!(turn.saw_eot);
         assert!(!turn.saw_done);
+    }
+
+    #[tokio::test]
+    async fn sq_exit_is_a_retryable_network_error_like_libsqli() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let exit = (Opcode::Exit as u16).to_be_bytes();
+        server_io.write_all(&exit).await.unwrap();
+
+        let err = conn.dispatch_turn(TurnResult::default()).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionAborted),
+            "got {err:?}"
+        );
+        assert_eq!(err.classify(), crate::error::ErrorClass::Network);
+        assert!(err.is_retryable());
     }
 
     /// Reads one 8-byte statement control request from the client and asserts its content.

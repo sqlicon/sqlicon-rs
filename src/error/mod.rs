@@ -209,26 +209,46 @@ pub struct RetryRecommendation {
     pub delay: Duration,
 }
 
-/// Base backoff delay in milliseconds for retryable errors.
-const RETRY_BASE_DELAY_MS: u64 = 50;
-/// Maximum backoff delay in milliseconds (capped exponential backoff).
-const RETRY_MAX_DELAY_MS: u64 = 5_000;
+/// SQLCODEs libsqli treats as transient connection-level failures (`sqlcode_is_retryable_network`).
+const RETRYABLE_NETWORK_SQLCODES: [i32; 5] = [-908, -912, -913, -932, -936];
+/// SQLCODEs libsqli treats as permanent data/schema errors (`sqlcode_is_nonretryable_data`):
+/// syntax, table not found, and locale mismatches.
+const NONRETRYABLE_DATA_SQLCODES: [i32; 4] = [-201, -206, -23101, -23197];
+/// ISAM codes (either sign) libsqli treats as transient lock contention
+/// (`isamcode_is_retryable`): record locked, deadlock, lock timeout, and 7351.
+const RETRYABLE_ISAMCODES: [u32; 4] = [107, 143, 154, 7351];
+
+/// Backoff `(base, max)` in milliseconds per class, from `sqli_retry_recommend`.
+const NETWORK_BACKOFF_MS: (u64, u64) = (250, 60_000);
+const SERVER_BACKOFF_MS: (u64, u64) = (100, 5_000);
+const OTHER_BACKOFF_MS: (u64, u64) = (200, 30_000);
+/// Largest backoff exponent (`attempt` is clamped to this, as in libsqli).
+const MAX_BACKOFF_SHIFT: u32 = 12;
 
 impl Error {
-    /// Classifies this error into a high-level [`ErrorClass`], mirroring `sqli_error_classify`.
-    pub fn classify(&self) -> ErrorClass {
+    /// Returns `(class, retryable)`; the rules are documented on [`Error::classify`].
+    fn classification(&self) -> (ErrorClass, bool) {
         match self {
-            Self::Eof => ErrorClass::None,
-            Self::Authentication(_) => ErrorClass::Auth,
-            Self::Io(_) => ErrorClass::Network,
-            Self::Protocol(_) | Self::InvalidState(_) => ErrorClass::Protocol,
-            Self::Server { sqlcode, .. } => {
-                if matches!(*sqlcode, -951 | -952 | -956 | -27000 | -27001) {
-                    ErrorClass::Auth
-                } else if matches!(*sqlcode, -908 | -930 | -25580 | -25582 | -25587) {
-                    ErrorClass::Network
+            Self::Eof => (ErrorClass::None, false),
+            Self::Authentication(_) => (ErrorClass::Auth, false),
+            Self::Io(_) => (ErrorClass::Network, true),
+            Self::Protocol(_) | Self::InvalidState(_) => (ErrorClass::Protocol, false),
+            Self::Server {
+                sqlcode,
+                isamcode,
+                sqlstate,
+                ..
+            } => {
+                if RETRYABLE_NETWORK_SQLCODES.contains(sqlcode)
+                    || RETRYABLE_ISAMCODES.contains(&isamcode.unsigned_abs())
+                {
+                    (ErrorClass::Network, true)
+                } else if sqlstate.starts_with("40") {
+                    (ErrorClass::Server, true)
+                } else if NONRETRYABLE_DATA_SQLCODES.contains(sqlcode) {
+                    (ErrorClass::Data, false)
                 } else {
-                    ErrorClass::Server
+                    (ErrorClass::Server, false)
                 }
             }
             Self::BufferTooSmall { .. }
@@ -236,60 +256,60 @@ impl Error {
             | Self::OutOfRange(_)
             | Self::Inexact(_)
             | Self::TypeMismatch { .. }
-            | Self::NullValue => ErrorClass::Data,
-            Self::Canceled | Self::Unsupported(_) | Self::Configuration(_) => ErrorClass::Unknown,
+            | Self::NullValue => (ErrorClass::Data, false),
+            Self::Canceled | Self::Unsupported(_) | Self::Configuration(_) => {
+                (ErrorClass::Unknown, false)
+            }
         }
     }
 
-    /// Returns `true` if this error is typically transient and safe to retry (e.g. lock/deadlock
-    /// contention, network timeout, or interrupted socket I/O), mirroring `sqli_error_is_retryable`.
+    /// Classifies this error into a high-level [`ErrorClass`], following
+    /// `sqli_error_classify` rule by rule and in the same order:
+    ///
+    /// 1. authentication failures: `Auth`, not retryable;
+    /// 2. any I/O error (incl. timeouts): `Network`, retryable;
+    /// 3. protocol errors: `Protocol`, not retryable;
+    /// 4. server errors with SQLCODE -908/-912/-913/-932/-936 or ISAM 107/143/154/7351
+    ///    (either sign): `Network`, retryable;
+    /// 5. server errors with SQLSTATE class `40` (transaction rollback): `Server`, retryable;
+    /// 6. server errors with SQLCODE -201/-206/-23101/-23197: `Data`, not retryable;
+    /// 7. any other server error: `Server`, not retryable.
+    ///
+    /// Variants that only exist on the Rust side keep their own class and are never
+    /// retryable.
+    pub fn classify(&self) -> ErrorClass {
+        self.classification().0
+    }
+
+    /// Returns `true` if this error is transient, mirroring `sqli_error_is_retryable`:
+    /// every I/O error, lock contention (ISAM 107/143/154/7351), connection-level SQLCODEs
+    /// -908/-912/-913/-932/-936, and SQLSTATE class `40`.
+    ///
+    /// A retry hint does not establish that replaying a particular operation is safe; the
+    /// connection's retry helpers additionally refuse statements that are not read-only.
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::Io(io_err) => matches!(
-                io_err.kind(),
-                std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::Interrupted
-                    | std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-            ),
-            Self::Server { sqlcode, isamcode, .. } => {
-                // Informix transient lock/deadlock/timeout SQLCODEs & ISAM codes.
-                matches!(
-                    *sqlcode,
-                    -243 | -244 | -245 | -246 | -250 | -263 | -271 | -908 | -25580 | -25582
-                ) || matches!(*isamcode, -107 | -113 | -134 | -143 | -144 | -154)
-            }
-            Self::Protocol(_)
-            | Self::BufferTooSmall { .. }
-            | Self::Authentication(_)
-            | Self::InvalidState(_)
-            | Self::InvalidArgument(_)
-            | Self::OutOfRange(_)
-            | Self::Inexact(_)
-            | Self::TypeMismatch { .. }
-            | Self::NullValue
-            | Self::Canceled
-            | Self::Unsupported(_)
-            | Self::Configuration(_)
-            | Self::Eof => false,
-        }
+        self.classification().1
     }
 
     /// Computes a capped exponential backoff [`RetryRecommendation`] for 0-based `attempt`,
-    /// mirroring `sqli_retry_recommend`.
+    /// mirroring `sqli_retry_recommend`: `base << min(attempt, 12)` capped at `max`, with
+    /// `(base, max)` of 250 ms / 60 s for network, 100 ms / 5 s for server, and
+    /// 200 ms / 30 s for other errors.
     pub fn retry_recommendation(&self, attempt: u32) -> RetryRecommendation {
-        if !self.is_retryable() {
+        let (class, retryable) = self.classification();
+        if !retryable {
             return RetryRecommendation {
                 should_retry: false,
                 delay: Duration::ZERO,
             };
         }
-        let shift = attempt.min(10);
-        let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
-        let delay_ms = RETRY_BASE_DELAY_MS
-            .saturating_mul(factor)
-            .min(RETRY_MAX_DELAY_MS);
+        let (base_ms, max_ms) = match class {
+            ErrorClass::Network => NETWORK_BACKOFF_MS,
+            ErrorClass::Server => SERVER_BACKOFF_MS,
+            _ => OTHER_BACKOFF_MS,
+        };
+        let factor = 1u64 << attempt.min(MAX_BACKOFF_SHIFT);
+        let delay_ms = base_ms.saturating_mul(factor).min(max_ms);
         RetryRecommendation {
             should_retry: true,
             delay: Duration::from_millis(delay_ms),
@@ -323,52 +343,107 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
     use super::*;
 
+    fn server(sqlcode: i32, isamcode: i32, sqlstate: &str) -> Error {
+        Error::Server {
+            sqlcode,
+            isamcode,
+            sqlstate: sqlstate.into(),
+            message: String::new(),
+        }
+    }
+
+    /// Every row of the libsqli `sqli_error_classify` table, incl. the cases where the
+    /// earlier Rust rules disagreed.
     #[test]
-    fn error_classification_and_retry_backoff() {
-        let lock_err = Error::Server {
-            sqlcode: -244,
-            isamcode: -107,
-            sqlstate: "IX000".into(),
-            message: "Could not do a physical-order read to fetch next row.".into(),
-        };
-        assert_eq!(lock_err.classify(), ErrorClass::Server);
-        assert!(lock_err.is_retryable());
-        assert_eq!(
-            lock_err.retry_recommendation(0),
-            RetryRecommendation {
-                should_retry: true,
-                delay: Duration::from_millis(50),
-            }
-        );
-        assert_eq!(
-            lock_err.retry_recommendation(10).delay,
-            Duration::from_millis(RETRY_MAX_DELAY_MS)
-        );
+    fn classification_matches_libsqli() {
+        use ErrorClass::{Data, Network, Server};
+        let cases: &[(i32, i32, &str, ErrorClass, bool)] = &[
+            // Connection-level SQLCODEs: network, retryable.
+            (-908, 0, "IX000", Network, true),
+            (-912, 0, "IX000", Network, true),
+            (-913, 0, "IX000", Network, true),
+            (-932, 0, "IX000", Network, true),
+            (-936, 0, "IX000", Network, true),
+            // Lock contention via ISAM code, either sign, whatever the SQLCODE.
+            (-244, -107, "IX000", Network, true),
+            (-244, 107, "IX000", Network, true),
+            (-243, -143, "IX000", Network, true),
+            (-263, -154, "IX000", Network, true),
+            (-271, 7351, "IX000", Network, true),
+            // Lock SQLCODEs without a lock ISAM code are not retried.
+            (-243, 0, "IX000", Server, false),
+            (-250, 0, "IX000", Server, false),
+            // ISAM codes libsqli does not retry.
+            (-271, -113, "IX000", Server, false),
+            (-271, -134, "IX000", Server, false),
+            (-271, -144, "IX000", Server, false),
+            // Codes the earlier Rust rules treated as network or auth.
+            (-930, 0, "IX000", Server, false),
+            (-25580, 0, "IX000", Server, false),
+            (-25582, 0, "IX000", Server, false),
+            (-25587, 0, "IX000", Server, false),
+            (-951, 0, "28000", Server, false),
+            (-27001, 0, "IX000", Server, false),
+            // SQLSTATE class 40: transaction rollback, retryable.
+            (-999, 0, "40001", Server, true),
+            // Permanent data/schema errors.
+            (-201, 0, "42000", Data, false),
+            (-206, -111, "42S02", Data, false),
+            (-23101, 0, "IX000", Data, false),
+            (-23197, 0, "IX000", Data, false),
+            // Anything else.
+            (-329, -111, "IX000", Server, false),
+        ];
+        for &(sqlcode, isamcode, sqlstate, class, retryable) in cases {
+            let err = server(sqlcode, isamcode, sqlstate);
+            assert_eq!(err.classify(), class, "SQLCODE {sqlcode} ISAM {isamcode}");
+            assert_eq!(
+                err.is_retryable(),
+                retryable,
+                "SQLCODE {sqlcode} ISAM {isamcode}"
+            );
+        }
+    }
 
-        let syntax_err = Error::Server {
-            sqlcode: -201,
-            isamcode: 0,
-            sqlstate: "42000".into(),
-            message: "A syntax error has occurred.".into(),
-        };
-        assert_eq!(syntax_err.classify(), ErrorClass::Server);
-        assert!(!syntax_err.is_retryable());
-        assert!(!syntax_err.retry_recommendation(0).should_retry);
-
-        let auth_err = Error::Server {
-            sqlcode: -951,
-            isamcode: 0,
-            sqlstate: "28000".into(),
-            message: "Incorrect password or user".into(),
-        };
-        assert_eq!(auth_err.classify(), ErrorClass::Auth);
-        assert!(!auth_err.is_retryable());
-
-        let timeout_err = Error::Io(std::io::Error::new(
+    #[test]
+    fn every_io_error_is_a_retryable_network_error() {
+        for kind in [
             std::io::ErrorKind::TimedOut,
-            "timed out",
-        ));
-        assert_eq!(timeout_err.classify(), ErrorClass::Network);
-        assert!(timeout_err.is_retryable());
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionAborted,
+        ] {
+            let err = Error::Io(std::io::Error::new(kind, "x"));
+            assert_eq!(err.classify(), ErrorClass::Network, "{kind:?}");
+            assert!(err.is_retryable(), "{kind:?}");
+        }
+        assert_eq!(
+            Error::Authentication("x".into()).classify(),
+            ErrorClass::Auth
+        );
+        assert!(!Error::Authentication("x".into()).is_retryable());
+        assert_eq!(Error::Protocol("x".into()).classify(), ErrorClass::Protocol);
+        assert!(!Error::Protocol("x".into()).is_retryable());
+    }
+
+    #[test]
+    fn backoff_matches_libsqli_per_class() {
+        let ms = |err: &Error, attempt| err.retry_recommendation(attempt).delay.as_millis();
+        let network = server(-908, 0, "IX000");
+        assert_eq!(ms(&network, 0), 250);
+        assert_eq!(ms(&network, 3), 2_000);
+        assert_eq!(ms(&network, 8), 60_000);
+        assert_eq!(ms(&network, u32::MAX), 60_000);
+
+        let rollback = server(-999, 0, "40001");
+        assert_eq!(ms(&rollback, 0), 100);
+        assert_eq!(ms(&rollback, 5), 3_200);
+        assert_eq!(ms(&rollback, 6), 5_000);
+
+        let syntax = server(-201, 0, "42000");
+        let rec = syntax.retry_recommendation(0);
+        assert!(!rec.should_retry);
+        assert_eq!(rec.delay, Duration::ZERO);
     }
 }

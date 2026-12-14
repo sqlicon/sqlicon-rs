@@ -111,3 +111,58 @@ async fn test_live_transactions_and_savepoints() {
     // Cleanup
     let _ = conn.execute(&format!("DROP TABLE {}", tbl)).await;
 }
+
+/// A row locked by another session must surface as the lock ISAM code libsqli retries
+/// (ISAM 107/154, classified as a retryable network-class error).
+#[tokio::test]
+async fn test_live_lock_conflict_is_retryable() {
+    use sqlicon_rs::error::ErrorClass;
+
+    let host = std::env::var("INFORMIX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let params = ConnectParams::new(&host, "9089", "ol_iep")
+        .database("sqli_log_test")
+        .credentials("admin", "admin")
+        .locales("de_DE.1252", "de_DE.1252");
+
+    let mut holder = match Connection::connect(params.clone()).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Skipping live lock test: cannot connect to engine ({e})");
+            return;
+        }
+    };
+    let mut waiter = Connection::connect(params).await.expect("second connect");
+
+    let tbl = format!("test_lock_{}", std::process::id());
+    let _ = holder.execute(&format!("DROP TABLE {tbl}")).await;
+    holder
+        .execute(&format!("CREATE TABLE {tbl} (id INT) LOCK MODE ROW"))
+        .await
+        .expect("create table");
+    holder
+        .execute(&format!("INSERT INTO {tbl} VALUES (1)"))
+        .await
+        .expect("insert");
+
+    holder.begin().await.expect("begin");
+    holder
+        .execute(&format!("UPDATE {tbl} SET id = 2 WHERE id = 1"))
+        .await
+        .expect("update under lock");
+
+    waiter
+        .execute("SET LOCK MODE TO NOT WAIT")
+        .await
+        .expect("set lock mode");
+    let err = waiter
+        .execute(&format!("UPDATE {tbl} SET id = 3 WHERE id = 1"))
+        .await
+        .expect_err("update of a locked row must fail");
+    eprintln!("lock conflict error: {err:?}");
+
+    holder.rollback().await.expect("rollback");
+    let _ = holder.execute(&format!("DROP TABLE {tbl}")).await;
+
+    assert_eq!(err.classify(), ErrorClass::Network, "{err:?}");
+    assert!(err.is_retryable(), "{err:?}");
+}
