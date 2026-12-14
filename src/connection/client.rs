@@ -2307,37 +2307,58 @@ impl Connection {
         }
     }
 
-    /// Closes an open cursor (`SQ_CLOSE`) without releasing the prepared statement handle.
+    /// Sends one statement control request (`SQ_ID id <opcode> SQ_EOT`) and consumes its
+    /// reply up to `SQ_EOT`, then any optional tail groups that are already available.
     ///
-    /// # Errors
-    /// Returns any I/O error from writing or flushing the close packet.
-    pub async fn close_cursor(&mut self, stmt_id: u16) -> Result<()> {
+    /// Leaving the reply unread would let the next request's dispatch consume it as its own
+    /// response. Mirrors libsqli's `sqli_send_stmt_control`.
+    async fn send_stmt_control(&mut self, stmt_id: u16, opcode: Opcode) -> Result<()> {
         let mut pkt = BytesMut::with_capacity(8);
         pkt.put_u16(Opcode::Id as u16);
         pkt.put_u16(stmt_id);
-        pkt.put_u16(Opcode::Close as u16);
+        pkt.put_u16(opcode as u16);
         pkt.put_u16(Opcode::Eot as u16);
 
         self.stream.write_all(&pkt).await?;
         self.stream.flush().await?;
-        Ok(())
+
+        let reply = TurnResult {
+            require_eot: true,
+            ..TurnResult::default()
+        };
+        self.dispatch_turn(reply).await?;
+        self.drain_pending_turns().await
+    }
+
+    /// Closes an open cursor (`SQ_CLOSE`) without releasing the prepared statement handle.
+    ///
+    /// # Errors
+    /// Returns an I/O or protocol error from the exchange, or the server error if the
+    /// server rejects the close.
+    pub async fn close_cursor(&mut self, stmt_id: u16) -> Result<()> {
+        self.send_stmt_control(stmt_id, Opcode::Close).await
     }
 
     /// Closes and releases a statement on the server.
     ///
-    /// Sends `SQ_ID`, `SQ_CLOSE`, and `SQ_RELEASE` packets to deallocate cursor buffers
-    /// and statement handles on the Informix engine.
+    /// Sends `SQ_CLOSE` and then `SQ_RELEASE`, each as its own request whose reply is read
+    /// before continuing, to deallocate cursor buffers and the statement handle on the
+    /// Informix engine. Like libsqli's `sqli_stmt_close_release`, a server rejection of the
+    /// close (for example a statement that never opened a cursor) does not prevent the
+    /// release.
+    ///
+    /// # Errors
+    /// Returns an I/O or protocol error from either exchange, or the server error if the
+    /// server rejects the release.
     pub async fn close_statement(&mut self, stmt_id: u16) -> Result<()> {
-        let mut pkt = BytesMut::with_capacity(12);
-        pkt.put_u16(Opcode::Id as u16);
-        pkt.put_u16(stmt_id);
-        pkt.put_u16(Opcode::Close as u16);
-        pkt.put_u16(Opcode::Release as u16);
-        pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&pkt).await?;
-        self.stream.flush().await?;
-        Ok(())
+        match self.send_stmt_control(stmt_id, Opcode::Close).await {
+            Ok(()) => {}
+            Err(err @ Error::Server { .. }) => {
+                debug!("SQ_CLOSE for statement {stmt_id} rejected, releasing anyway: {err}");
+            }
+            Err(err) => return Err(err),
+        }
+        self.send_stmt_control(stmt_id, Opcode::Release).await
     }
 
     /// Whether the connection currently has an active transaction.
@@ -3800,6 +3821,65 @@ mod protocol_hardening_tests {
         let turn = conn.dispatch_turn(TurnResult::default()).await.unwrap();
         assert!(turn.saw_eot);
         assert!(!turn.saw_done);
+    }
+
+    /// Reads one 8-byte statement control request from the client and asserts its content.
+    async fn expect_stmt_control(server_io: &mut UnixStream, stmt_id: u16, opcode: Opcode) {
+        use tokio::io::AsyncReadExt;
+        let mut req = [0u8; 8];
+        server_io.read_exact(&mut req).await.unwrap();
+        let mut expected = BytesMut::new();
+        expected.put_u16(Opcode::Id as u16);
+        expected.put_u16(stmt_id);
+        expected.put_u16(opcode as u16);
+        expected.put_u16(Opcode::Eot as u16);
+        assert_eq!(&req[..], &expected[..], "unexpected request for {opcode:?}");
+    }
+
+    #[tokio::test]
+    async fn close_statement_sends_close_and_release_and_reads_each_reply() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let server_task = tokio::spawn(async move {
+            let eot = (Opcode::Eot as u16).to_be_bytes();
+            expect_stmt_control(&mut server_io, 7, Opcode::Close).await;
+            server_io.write_all(&eot).await.unwrap();
+            expect_stmt_control(&mut server_io, 7, Opcode::Release).await;
+            server_io.write_all(&eot).await.unwrap();
+            server_io
+        });
+
+        conn.close_statement(7).await.unwrap();
+        let _server_io = server_task.await.unwrap();
+        // Both replies were consumed: nothing is left for the next request.
+        assert_eq!(conn.stream.peek_u16(0).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn close_statement_releases_even_if_server_rejects_close() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+
+        let server_task = tokio::spawn(async move {
+            expect_stmt_control(&mut server_io, 3, Opcode::Close).await;
+            let mut err = BytesMut::new();
+            err.put_u16(Opcode::Err as u16);
+            err.put_i16(-400); // sqlcode
+            err.put_i16(0); // isamcode
+            err.put_u32(0); // offset (remove_64k_limit layout)
+            err.put_u16(0); // empty message
+            err.put_u16(Opcode::Eot as u16);
+            server_io.write_all(&err).await.unwrap();
+            expect_stmt_control(&mut server_io, 3, Opcode::Release).await;
+            let eot = (Opcode::Eot as u16).to_be_bytes();
+            server_io.write_all(&eot).await.unwrap();
+            server_io
+        });
+
+        conn.close_statement(3).await.unwrap();
+        let _server_io = server_task.await.unwrap();
+        assert_eq!(conn.stream.peek_u16(0).await.unwrap(), None);
     }
 
     #[tokio::test]
