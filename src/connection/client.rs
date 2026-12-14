@@ -4,6 +4,7 @@ use crate::connection::cancel::{CancelOperation, CancelOutcome, CancelSnapshot, 
 use crate::connection::capabilities::ServerCapabilities;
 use crate::connection::handshake::*;
 use crate::connection::params::ConnectParams;
+use crate::connection::secret::SecretPacket;
 use crate::connection::sblob::{
     build_ifx_lo_spec, SblobHandle, SblobOpenMode, SblobOptions, SblobReadCursor, SblobSeekWhence,
     SblobType, SblobWriteStreamError, IFX_LO_SPEC_SIZE, SBLOB_LOCATOR_MAX,
@@ -27,6 +28,7 @@ use bytes::{BufMut, BytesMut};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tracing::{debug, info, trace, warn};
+use zeroize::Zeroize;
 
 /// Local classification of a dispatch outcome, used only to drive
 /// [`Connection::execute_stmt_cancelable`]'s outcome/discard decision -- mirrors the kinds of
@@ -305,7 +307,7 @@ impl Connection {
         // not echo back whatever password the caller happened to supply.
         let mut params = params;
         if is_unix_socket {
-            params.password.clear();
+            params.password.zeroize();
         }
         let io_timeout = resolve_io_timeout(params.io_timeout)?;
 
@@ -369,8 +371,8 @@ impl Connection {
             debug!("Connected TCP socket, initiating SL/CONREQ handshake");
 
             // Step 1: Send SL-framed CONREQ
-            let conreq = build_conreq_packet(&params, "tlitcp")?;
-            stream.write_all(&conreq).await?;
+            let conreq = SecretPacket::from(build_conreq_packet(&params, "tlitcp")?);
+            stream.write_all(conreq.as_slice()).await?;
             stream.flush().await?;
 
             // Step 2: Read SL response header & body
@@ -456,7 +458,9 @@ impl Connection {
                     } else {
                         // Password prompt: reply with password
                         let pass_bytes = params.password.as_bytes();
-                        let mut resp = bytes::BytesMut::with_capacity(4 + pass_bytes.len() + 2);
+                        // Exact final size (opcode, length, password, NUL, pad, EOT) so the
+                        // buffer never reallocates and leaves a stray copy of the password.
+                        let mut resp = bytes::BytesMut::with_capacity(pass_bytes.len() + 8);
                         resp.extend_from_slice(&[0x00, Opcode::Response as u8]);
                         resp.extend_from_slice(&((pass_bytes.len() + 1) as u16).to_be_bytes());
                         resp.extend_from_slice(pass_bytes);
@@ -465,7 +469,8 @@ impl Connection {
                             resp.extend_from_slice(&[0x00]); // Pad
                         }
                         resp.extend_from_slice(&[0x00, Opcode::Eot as u8]);
-                        stream.write_all(&resp).await?;
+                        let resp = SecretPacket::from(resp);
+                        stream.write_all(resp.as_slice()).await?;
                         stream.flush().await?;
                     }
                 } else {

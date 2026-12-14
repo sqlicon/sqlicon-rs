@@ -7,6 +7,7 @@ use crate::protocol::constants::*;
 use crate::protocol::opcodes::Opcode;
 use crate::protocol::sl_header::SlHeader;
 use bytes::{BufMut, BytesMut};
+use zeroize::Zeroize;
 
 /// Builds the complete `CONREQ` frame (SL Header + ASC-BINARY body).
 pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<BytesMut> {
@@ -166,6 +167,8 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
     let mut frame = BytesMut::with_capacity(pdu_size as usize);
     sl_header.encode(&mut frame);
     frame.put_slice(&body);
+    // `body` holds the password in clear; only the returned frame may keep a copy.
+    body.as_mut().zeroize();
 
     Ok(frame)
 }

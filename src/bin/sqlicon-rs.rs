@@ -1764,19 +1764,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             process::exit(EXIT_PROFILE_EXISTS);
         }
         let mut p = if let Some(ref uri) = args.connect_uri {
-            let cp = ConnectParams::from_uri(uri)?;
+            // ConnectParams implements Drop (password wipe), so fields are taken, not moved.
+            let mut cp = ConnectParams::from_uri(uri)?;
             let mut prof = Profile::new(name);
-            prof.host = Some(cp.hostname);
-            prof.port = Some(cp.service);
-            prof.server = Some(cp.server);
-            prof.database = cp.database;
-            prof.user = Some(cp.username);
-            prof.password = Some(cp.password);
-            prof.client_locale = Some(cp.client_locale);
-            prof.db_locale = Some(cp.db_locale);
+            prof.host = Some(std::mem::take(&mut cp.hostname));
+            prof.port = Some(std::mem::take(&mut cp.service));
+            prof.server = Some(std::mem::take(&mut cp.server));
+            prof.database = cp.database.take();
+            prof.user = Some(std::mem::take(&mut cp.username));
+            prof.password = Some(std::mem::take(&mut cp.password));
+            prof.client_locale = Some(std::mem::take(&mut cp.client_locale));
+            prof.db_locale = Some(std::mem::take(&mut cp.db_locale));
             prof.ssl_enable = Some(cp.ssl_enable);
             prof.ssl_verify_peer = Some(cp.ssl_verify_peer);
-            prof.ssl_ca_file = cp.ssl_ca_file;
+            prof.ssl_ca_file = cp.ssl_ca_file.take();
             prof
         } else {
             let mut prof = Profile::new(name);

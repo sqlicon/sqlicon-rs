@@ -105,3 +105,13 @@ fn test_uri_onsocssl_verify_peer_can_be_disabled_explicitly() {
         );
     }
 }
+
+#[test]
+fn test_connect_params_debug_redacts_password() {
+    let uri = "informix+onsoctcp://admin:s3cret-pw@db-host:9088/db?INFORMIXSERVER=srv";
+    let params = ConnectParams::from_uri(uri).unwrap();
+    let debug = format!("{params:?}");
+    assert!(!debug.contains("s3cret-pw"), "password leaked: {debug}");
+    assert!(debug.contains("<redacted>"));
+    assert!(debug.contains("admin"), "non-secret fields stay visible");
+}

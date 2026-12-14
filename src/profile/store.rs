@@ -1,13 +1,18 @@
 //! Profile store parsing, serialization, and management (~/.config/sqlicon/profiles.conf).
 
-use crate::connection::params::{ConnectParams, SslMode};
+use crate::connection::params::{ConnectParams, REDACTED, SslMode};
 use crate::error::{Error, Result};
 use crate::profile::crypto::{decrypt_profile_secret, encrypt_profile_secret};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+use zeroize::Zeroize;
+
+/// A saved connection profile. `Debug` output never contains the password, and the
+/// password is wiped from memory when the value is dropped.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct Profile {
     pub name: String,
     pub host: Option<String>,
@@ -30,12 +35,39 @@ pub struct Profile {
     pub password_decrypt_error: Option<String>,
 }
 
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let password = self.password.as_ref().map(|_| REDACTED);
+        f.debug_struct("Profile")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("server", &self.server)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &password)
+            .field("client_locale", &self.client_locale)
+            .field("db_locale", &self.db_locale)
+            .field("ssl_enable", &self.ssl_enable)
+            .field("ssl_verify_peer", &self.ssl_verify_peer)
+            .field("ssl_ca_file", &self.ssl_ca_file)
+            .field("password_decrypt_error", &self.password_decrypt_error)
+            .finish()
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
 impl Profile {
     pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            ..Default::default()
-        }
+        // Struct-update syntax is unavailable because Profile implements Drop.
+        let mut profile = Self::default();
+        profile.name = name.into();
+        profile
     }
 
     pub fn to_connect_params(&self) -> Result<ConnectParams> {

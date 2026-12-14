@@ -7,6 +7,7 @@ pub mod handshake;
 pub mod params;
 pub mod pool;
 pub mod sblob;
+mod secret;
 pub mod sqlhosts;
 pub mod transaction;
 

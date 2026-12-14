@@ -103,3 +103,13 @@ profile.broken.password_enc=not-valid-base64-ciphertext\n";
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn profile_debug_redacts_password() {
+    let mut profile = sqlicon_rs::Profile::new("prod");
+    profile.user = Some("admin".into());
+    profile.password = Some("s3cret-pw".into());
+    let debug = format!("{profile:?}");
+    assert!(!debug.contains("s3cret-pw"), "password leaked: {debug}");
+    assert!(debug.contains("<redacted>"));
+}

@@ -11,6 +11,8 @@ tracing = "0.1"
 sha2 = "0.10"
 aes-gcm = "0.10"
 base64 = "0.22"
+# Wipes passwords held in ConnectParams/Profile and in handshake buffers (coding_rust.md).
+zeroize = "1"
 libc = "0.2"
 encoding_rs = { version = "0.8.42", default-features = false, features = ["alloc"] }
 # encoding_rs has no codecs for the DOS single-byte code pages CP852/857/864;

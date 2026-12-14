@@ -1,6 +1,12 @@
 //! Connection parameters for Informix database connections.
 
+use std::fmt;
 use std::time::Duration;
+
+use zeroize::Zeroize;
+
+/// Placeholder printed instead of a secret in `Debug` output.
+pub(crate) const REDACTED: &str = "<redacted>";
 
 /// TLS mode for [`ConnectParams::ssl`]. Replaces two same-typed, easily-transposed `bool`
 /// parameters (`enable`, `verify_peer`) with a single value whose meaning is readable at
@@ -15,7 +21,11 @@ pub enum SslMode {
     EnabledVerifyPeer,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Connection settings for one Informix session.
+///
+/// `Debug` output never contains the password, and the password is wiped from memory when
+/// the value is dropped.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectParams {
     pub hostname: String,
     pub service: String, // port or service name, e.g. "9088" or "/tmp/ol_informix1210.sock"
@@ -47,6 +57,33 @@ pub struct ConnectParams {
     pub io_timeout: Option<Duration>,
 }
 
+impl fmt::Debug for ConnectParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectParams")
+            .field("hostname", &self.hostname)
+            .field("service", &self.service)
+            .field("server", &self.server)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &REDACTED)
+            .field("client_locale", &self.client_locale)
+            .field("db_locale", &self.db_locale)
+            .field("fetch_buf_size", &self.fetch_buf_size)
+            .field("ssl_enable", &self.ssl_enable)
+            .field("ssl_verify_peer", &self.ssl_verify_peer)
+            .field("ssl_ca_file", &self.ssl_ca_file)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .finish()
+    }
+}
+
+impl Drop for ConnectParams {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
 impl Default for ConnectParams {
     fn default() -> Self {
         Self {
@@ -74,12 +111,12 @@ impl ConnectParams {
         service: P,
         server: S,
     ) -> Self {
-        Self {
-            hostname: hostname.into(),
-            service: service.into(),
-            server: server.into(),
-            ..Default::default()
-        }
+        // Struct-update syntax is unavailable because ConnectParams implements Drop.
+        let mut params = Self::default();
+        params.hostname = hostname.into();
+        params.service = service.into();
+        params.server = server.into();
+        params
     }
 
     pub fn database<D: Into<String>>(mut self, db: D) -> Self {
@@ -152,13 +189,12 @@ impl ConnectParams {
             (entry.hostname.clone(), entry.service.clone())
         };
 
-        Ok(Self {
-            hostname,
-            service,
-            server: entry.server_name.clone(),
-            ssl_enable: protocol == "onsocssl",
-            ..Default::default()
-        })
+        let mut params = Self::default();
+        params.hostname = hostname;
+        params.service = service;
+        params.server = entry.server_name.clone();
+        params.ssl_enable = protocol == "onsocssl";
+        Ok(params)
     }
 
     /// Parse connection parameters from an Informix connection URI:
