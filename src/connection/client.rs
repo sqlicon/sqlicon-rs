@@ -81,6 +81,22 @@ fn merge_protocol_capabilities(
     }
 }
 
+/// Largest tuple accepted from the server (libsqli `SQLI_MAX_TUPLE_BYTES`).
+const MAX_TUPLE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest DESCRIBE column-name block accepted (libsqli `SQLI_DESCRIPTOR_MAX_BYTES`).
+const MAX_DESCRIBE_NAMES_BYTES: usize = 16 * 1024 * 1024;
+
+/// Converts a length announced by the server, rejecting it with [`Error::Protocol`] above
+/// `limit` before any of the payload is buffered.
+fn server_length(announced: u32, limit: usize, what: &str) -> Result<usize> {
+    match usize::try_from(announced) {
+        Ok(len) if len <= limit => Ok(len),
+        _ => Err(Error::Protocol(format!(
+            "{what} too large: {announced} bytes (limit {limit})"
+        ))),
+    }
+}
+
 /// `SQ_SFETCH` direction for sequential forward fetching (libsqli `sqli_send_scroll_fetch`
 /// with scroll type 1).
 const SFETCH_NEXT: u16 = 1;
@@ -950,8 +966,11 @@ impl Connection {
         let field_count = usize::from(self.stream.read_u16().await?);
 
         let names_length = if self.capabilities.extended_describe {
-            usize::try_from(self.stream.read_u32().await?)
-                .map_err(|_| Error::Protocol("DESCRIBE names_length exceeds usize".into()))?
+            server_length(
+                self.stream.read_u32().await?,
+                MAX_DESCRIBE_NAMES_BYTES,
+                "DESCRIBE names",
+            )?
         } else {
             usize::from(self.stream.read_u16().await?)
         };
@@ -1219,7 +1238,8 @@ impl Connection {
                 14 => {
                     // SQ_TUPLE
                     let _warn = self.stream.read_u16().await?;
-                    let tuple_size = self.stream.read_u32().await? as usize;
+                    let tuple_size =
+                        server_length(self.stream.read_u32().await?, MAX_TUPLE_BYTES, "SQ_TUPLE")?;
                     let tuple_bytes = self.stream.read_bytes(tuple_size).await?;
                     if tuple_size % 2 != 0 {
                         self.stream.drain(1).await?;
@@ -1375,8 +1395,11 @@ impl Connection {
                         ));
                     };
                     let _warn = self.stream.read_u16().await?;
-                    let tuple_size = usize::try_from(self.stream.read_u32().await?)
-                        .map_err(|_| Error::Protocol("SQ_SGKTUPLE size exceeds usize".into()))?;
+                    let tuple_size = server_length(
+                        self.stream.read_u32().await?,
+                        MAX_TUPLE_BYTES,
+                        "SQ_SGKTUPLE",
+                    )?;
                     let tuple_bytes = self.stream.read_bytes(tuple_size).await?;
                     if tuple_size % 2 != 0 {
                         self.stream.drain(1).await?;
@@ -4418,6 +4441,35 @@ pub(crate) mod protocol_hardening_tests {
         );
         conn.track_transaction_statement(STMT_ROLLBACK_WORK);
         assert!(conn.open_cursors.is_empty());
+    }
+
+    #[test]
+    fn server_lengths_above_the_libsqli_limits_are_rejected() {
+        assert_eq!(server_length(16, MAX_TUPLE_BYTES, "SQ_TUPLE").unwrap(), 16);
+        let limit = u32::try_from(MAX_TUPLE_BYTES).unwrap();
+        assert!(server_length(limit, MAX_TUPLE_BYTES, "SQ_TUPLE").is_ok());
+        assert!(matches!(
+            server_length(limit + 1, MAX_TUPLE_BYTES, "SQ_TUPLE"),
+            Err(Error::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_tuple_fails_without_waiting_for_its_payload() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let mut wire = BytesMut::new();
+        wire.put_u16(14); // SQ_TUPLE
+        wire.put_u16(0); // warnings
+        wire.put_u32(u32::MAX); // announced size; no payload follows
+        server_io.write_all(&wire).await.unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            conn.dispatch_turn(TurnResult::default()),
+        )
+        .await
+        .expect("client waited for a 4 GiB payload");
+        assert!(matches!(res, Err(Error::Protocol(_))), "got {res:?}");
     }
 
     #[test]
