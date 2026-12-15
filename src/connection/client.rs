@@ -3643,17 +3643,7 @@ impl Connection {
 
 
         if resp_op == Opcode::Err as u16 {
-            // Drain error
-            let sqlcode = self.stream.read_u16().await? as i16;
-            let isamcode = self.stream.read_u16().await? as i16;
-            self.stream.drain(if self.capabilities.remove_64k_limit { 4 } else { 2 }).await?;
-            let msg = self.read_str().await?;
-            return Err(Error::Server {
-                sqlcode: sqlcode as i32,
-                isamcode: isamcode as i32,
-                sqlstate: "".to_string(),
-                message: msg,
-            });
+            return Err(self.read_sblob_sq_err().await?);
         }
 
         if resp_op != Opcode::Lodata as u16 {
@@ -3664,7 +3654,7 @@ impl Connection {
 
         // Response body: optype(2), file_size(4). The read path ignores optype, as libsqli does.
         let _optype = self.stream.read_u16().await?;
-        let file_size = self.stream.read_u32().await? as usize;
+        let file_size = self.read_sblob_size().await?;
 
         if file_size == 0 {
             // Drain trailing SQ_DONE / SQ_EOT
@@ -3768,16 +3758,7 @@ impl Connection {
         };
 
         if resp_op == Opcode::Err as u16 {
-            let sqlcode = self.stream.read_u16().await? as i16;
-            let isamcode = self.stream.read_u16().await? as i16;
-            self.stream.drain(if self.capabilities.remove_64k_limit { 4 } else { 2 }).await?;
-            let msg = self.read_str().await?;
-            return Err(Error::Server {
-                sqlcode: sqlcode as i32,
-                isamcode: isamcode as i32,
-                sqlstate: "".to_string(),
-                message: msg,
-            });
+            return Err(self.read_sblob_sq_err().await?);
         }
 
         if resp_op != Opcode::Lodata as u16 {
@@ -3787,7 +3768,7 @@ impl Connection {
         }
 
         let _optype = self.stream.read_u16().await?;
-        let remaining_size = self.stream.read_u32().await? as usize;
+        let remaining_size = self.read_sblob_size().await?;
 
         if remaining_size == 0 {
             self.drain_sblob_trailing().await?;
@@ -3879,16 +3860,7 @@ impl Connection {
 
 
         if resp_op == Opcode::Err as u16 {
-            let sqlcode = self.stream.read_u16().await? as i16;
-            let isamcode = self.stream.read_u16().await? as i16;
-            self.stream.drain(if self.capabilities.remove_64k_limit { 4 } else { 2 }).await?;
-            let msg = self.read_str().await?;
-            return Err(Error::Server {
-                sqlcode: sqlcode as i32,
-                isamcode: isamcode as i32,
-                sqlstate: "".to_string(),
-                message: msg,
-            });
+            return Err(self.read_sblob_sq_err().await?);
         }
 
         if resp_op != Opcode::Lodata as u16 {
@@ -3898,11 +3870,16 @@ impl Connection {
         }
 
         let optype = self.stream.read_u16().await?;
-        let resp_size = self.stream.read_u32().await? as i32;
+        let resp_size = i32::from_be_bytes(self.stream.read_u32().await?.to_be_bytes());
 
         self.drain_sblob_trailing().await?;
 
-        if optype != 2 || resp_size < 0 {
+        if resp_size < 0 {
+            // A failed write reports its SQLCODE in place of the size, e.g. -12014 for an
+            // unknown descriptor.
+            return Err(sblob_status_error(resp_size));
+        }
+        if optype != 2 {
             return Err(Error::Protocol(format!(
                 "smartblob write failed: optype={optype} resp_size={resp_size}"
             )));
@@ -4007,6 +3984,30 @@ impl Connection {
     /// so this blocks on the read exactly like the rest of this file's dispatch loop does,
     /// rather than racing a fixed timeout that could truncate the drain under latency and
     /// desynchronize the next request.
+    /// Reads an `SQ_ERR` answering an `SQ_LODATA` request with the shared layout-aware parser
+    /// and consumes the closing `SQ_EOT`, so the connection stays in sync.
+    async fn read_sblob_sq_err(&mut self) -> Result<Error> {
+        let (err, saw_eot) = self.read_sq_err_and_eot().await?;
+        if !saw_eot {
+            self.drain_sblob_trailing().await?;
+        }
+        Ok(err)
+    }
+
+    /// Reads the size of an `SQ_LODATA` read reply. A failed read (captured from Informix
+    /// 14.10: unknown descriptor) sends size -1 followed by the SQLCODE as an `i16`, then
+    /// `SQ_EOT`; that is consumed and returned as [`Error::Server`].
+    async fn read_sblob_size(&mut self) -> Result<usize> {
+        let size = i32::from_be_bytes(self.stream.read_u32().await?.to_be_bytes());
+        if size < 0 {
+            let sqlcode = i16::from_be_bytes(self.stream.read_u16().await?.to_be_bytes());
+            self.drain_sblob_trailing().await?;
+            return Err(sblob_status_error(i32::from(sqlcode)));
+        }
+        usize::try_from(size)
+            .map_err(|_| Error::Protocol(format!("SQ_LODATA size {size} exceeds usize")))
+    }
+
     /// Drains the trailer of an SBLOB/fastpath turn until `SQ_EOT`, as every trailing loop in
     /// libsqli's `sqli_sblob.c` does: `SQ_DONE` carries a 10-byte payload, every other opcode
     /// is skipped **without consuming payload** — the server terminates a chunk stream with a
@@ -4027,6 +4028,17 @@ impl Connection {
         Err(Error::Protocol(
             "unbounded SQ_LODATA trailer without SQ_EOT (protocol desync)".into(),
         ))
+    }
+}
+
+/// The error for an `SQ_LODATA` reply that carries a SQLCODE instead of a size, with the
+/// catalog text as message (the reply carries none).
+fn sblob_status_error(sqlcode: i32) -> Error {
+    Error::Server {
+        sqlcode,
+        isamcode: 0,
+        sqlstate: String::new(),
+        message: crate::error::lookup_error_message(sqlcode).unwrap_or_default(),
     }
 }
 
