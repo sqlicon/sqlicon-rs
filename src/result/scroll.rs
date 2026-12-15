@@ -294,7 +294,7 @@ impl<'a> ScrollCursor<'a> {
     ///
     /// # Errors
     /// Returns any I/O, protocol, or server error from closing the cursor/statement.
-    pub async fn close(&mut self) -> Result<()> {
+    pub async fn close(mut self) -> Result<()> {
         if let Some(conn) = self.conn.take() {
             if self.owns_statement {
                 conn.close_statement(self.stmt_id).await?;
@@ -303,5 +303,16 @@ impl<'a> ScrollCursor<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// A cursor dropped without [`close`](ScrollCursor::close) stays open on the server; the
+/// connection closes it (and releases an owned statement) at its next operation, since Drop
+/// cannot await.
+impl Drop for ScrollCursor<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            conn.abandon_statement(self.stmt_id, self.owns_statement);
+        }
     }
 }

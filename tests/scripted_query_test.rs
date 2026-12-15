@@ -12,6 +12,7 @@
 mod support;
 
 use sqlicon_rs::{Error, ParameterValue};
+use std::time::Duration;
 use support::{
     BYTE, Col, INT, Protocols, TEXT, command, connected, count, cursor_server, describe, done, eot,
     err, int_tuple, op, tuple, words,
@@ -216,7 +217,6 @@ async fn closing_a_stream_early_closes_the_cursor_and_keeps_the_connection() {
         let first = stream.next().await.unwrap().unwrap().get_i32(0).unwrap();
         let second = stream.next().await.unwrap().unwrap().get_i32(0).unwrap();
         stream.close().await.unwrap();
-        drop(stream);
         assert!(conn.is_alive());
         let again = conn.query(SELECT).await.unwrap();
         drop(conn);
@@ -238,6 +238,97 @@ async fn closing_a_stream_early_closes_the_cursor_and_keeps_the_connection() {
     assert_eq!(again, 5, "the connection is reusable after the early close");
     assert_eq!(count(&requests, op::CLOSE), 2);
     assert_eq!(count(&requests, op::RELEASE), 2);
+}
+
+/// The commands of `requests` in order.
+fn commands(requests: &[Vec<u8>]) -> Vec<u16> {
+    requests.iter().map(|r| command(r)).collect()
+}
+
+/// A stream dropped mid-result leaves its cursor open; the next operation closes and
+/// releases it before its own request.
+#[tokio::test]
+async fn a_dropped_stream_is_released_by_the_next_operation() {
+    let (mut conn, mut peer, _server) = connected(Protocols::default()).await;
+    let client = async {
+        let mut stream = conn.query_stream(SELECT).await.unwrap();
+        let first = stream.next().await.unwrap().unwrap().get_i32(0).unwrap();
+        drop(stream);
+        conn.ping().await.unwrap();
+        drop(conn);
+        first
+    };
+    let responder = |request: &[u8]| match command(request) {
+        op::PREPARE => two_int_describe(),
+        // More rows than one batch: no DONE, the cursor stays open.
+        op::NFETCH => [int_tuple(&[1, 10]), int_tuple(&[2, 20]), eot()].concat(),
+        op::CLOSE | op::RELEASE => eot(),
+        _ => [done(0), eot()].concat(),
+    };
+    let (first, requests) = tokio::join!(client, peer.serve(responder));
+    assert_eq!(first, Some(1));
+    let sent = commands(&requests);
+    let fetch = sent.iter().position(|&c| c == op::NFETCH).unwrap();
+    assert_eq!(
+        sent[fetch + 1..fetch + 3],
+        [op::CLOSE, op::RELEASE],
+        "{sent:?}"
+    );
+}
+
+/// A scroll cursor dropped without close() is closed and released by the next operation.
+#[tokio::test]
+async fn a_dropped_scroll_cursor_is_released_by_the_next_operation() {
+    let (mut conn, mut peer, _server) = connected(Protocols::default()).await;
+    let sfetches = std::sync::Arc::default();
+    let client = async {
+        let mut cursor = conn.query_scrollable("SELECT n FROM t").await.unwrap();
+        let first = cursor.first().await.unwrap().map(|r| r.get_i32(0).unwrap());
+        drop(cursor);
+        conn.ping().await.unwrap();
+        drop(conn);
+        first
+    };
+    let (first, requests) = tokio::join!(client, peer.serve(scroll_server(3, sfetches)));
+    assert_eq!(first, Some(Some(1)));
+    let sent = commands(&requests);
+    let fetch = sent.iter().position(|&c| c == op::SFETCH).unwrap();
+    assert_eq!(
+        sent[fetch + 1..fetch + 3],
+        [op::CLOSE, op::RELEASE],
+        "{sent:?}"
+    );
+}
+
+/// A fetch whose future is dropped before the reply arrives leaves the wire out of step:
+/// the next operation fails and the connection is discarded instead of misreading the
+/// late reply.
+#[tokio::test]
+async fn an_interrupted_fetch_discards_the_connection() {
+    let (mut conn, mut peer, _server) = connected(Protocols::default()).await;
+    let client = async {
+        let mut stream = conn.query_stream(SELECT).await.unwrap();
+        let fetch = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
+        assert!(fetch.is_err(), "the fetch must still be waiting");
+        drop(stream);
+        let err = conn.ping().await.unwrap_err();
+        let discarded = conn.is_discarded();
+        drop(conn);
+        (err, discarded)
+    };
+    let responder = |request: &[u8]| match command(request) {
+        op::PREPARE => two_int_describe(),
+        op::NFETCH => Vec::new(), // never answered
+        _ => [done(0), eot()].concat(),
+    };
+    let ((err, discarded), requests) = tokio::join!(client, peer.serve(responder));
+    assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
+    assert!(discarded);
+    assert_eq!(
+        count(&requests, op::CLOSE),
+        0,
+        "nothing is sent after the interruption"
+    );
 }
 
 /// libsqli fails the fetch on a short tuple; this port delivers the row and reports the
@@ -437,7 +528,6 @@ async fn scroll_cursor_positions_like_libsqli() {
         let prev_pos = cursor.position();
         let past = cursor.absolute(9).await.unwrap();
         cursor.close().await.unwrap();
-        drop(cursor);
         drop(conn);
         (
             first,
@@ -496,7 +586,6 @@ async fn scroll_cursor_over_an_empty_result_returns_none() {
         let first = cursor.first().await.unwrap().is_none();
         let last = cursor.last().await.unwrap().is_none();
         cursor.close().await.unwrap();
-        drop(cursor);
         drop(conn);
         (first, last)
     };

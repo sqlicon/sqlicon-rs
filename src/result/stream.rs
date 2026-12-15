@@ -103,7 +103,7 @@ impl<'a> RowStream<'a> {
     ///
     /// # Errors
     /// Returns any I/O or protocol error encountered while closing the cursor/statement.
-    pub async fn close(&mut self) -> Result<()> {
+    pub async fn close(mut self) -> Result<()> {
         if !self.done {
             self.done = true;
             if let Some(conn) = self.conn.take() {
@@ -115,5 +115,17 @@ impl<'a> RowStream<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// A stream dropped before its end leaves its cursor open; the connection closes it (and
+/// releases an owned statement) at its next operation, since Drop cannot await.
+impl Drop for RowStream<'_> {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(conn) = self.conn.take()
+        {
+            conn.abandon_statement(self.stmt_id, self.owns_statement);
+        }
     }
 }

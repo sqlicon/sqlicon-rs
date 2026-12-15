@@ -134,9 +134,9 @@ pub(crate) async fn run_query(
     rt: &mut ShellRuntime,
     stmt: &sqlicon_rs::PreparedStatement,
 ) -> Result<u64, sqlicon_rs::Error> {
-    let mut stream = conn.query_stmt_stream(stmt, &[]).await?;
+    let stream = conn.query_stmt_stream(stmt, &[]).await?;
     let mut writer = rt.get_writer()?;
-    render_stream(&mut *writer, rt, &mut stream).await
+    render_stream(&mut *writer, rt, stream).await
 }
 
 /// One unit of shell input: a dot command or a complete SQL statement.

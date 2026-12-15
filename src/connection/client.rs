@@ -475,6 +475,14 @@ pub struct Connection {
     /// holdability the cursor was opened with (libsqli `cursor_open` plus its commit/rollback
     /// epochs): a commit closes non-hold cursors, a rollback closes all of them.
     open_cursors: HashMap<u16, CursorHoldability>,
+    /// Statements of row streams and scroll cursors dropped before their end, with whether
+    /// the statement itself is released too (`true`) or only its cursor closed. The next
+    /// operation sends the close/release (Drop cannot await).
+    abandoned_statements: Vec<(u16, bool)>,
+    /// Set while a cursor fetch is on the wire. Still set at the next operation means a
+    /// fetch future was dropped mid-reply: the stream is out of step and the connection
+    /// is discarded.
+    fetch_in_flight: bool,
     /// Statements once opened with `SQ_SCROLL`: the server keeps that cursor type for the
     /// statement and rejects a later plain OPEN with -285, so they are always reopened
     /// scrollable.
@@ -719,6 +727,8 @@ impl Connection {
                 lo_create_dbname: Vec::new(),
                 lifecycle: Arc::new(AtomicU8::new(0)),
                 open_cursors: HashMap::new(),
+                abandoned_statements: Vec::new(),
+                fetch_in_flight: false,
                 scroll_statements: HashSet::new(),
                 ansi_mode: false,
             };
@@ -765,6 +775,8 @@ impl Connection {
             lo_create_dbname: Vec::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
             open_cursors: HashMap::new(),
+            abandoned_statements: Vec::new(),
+            fetch_in_flight: false,
             scroll_statements: HashSet::new(),
             ansi_mode: false,
         })
@@ -869,6 +881,69 @@ impl Connection {
         Ok(())
     }
 
+    /// Entry check of every operation: the connection must not be discarded, no fetch may
+    /// have been interrupted mid-reply, and statements of dropped streams and cursors are
+    /// closed/released first.
+    async fn begin_op(&mut self) -> Result<()> {
+        self.ensure_not_discarded()?;
+        self.ensure_no_interrupted_fetch()?;
+        self.release_abandoned_statements().await
+    }
+
+    /// Discards the connection if a fetch future was dropped before its reply was read.
+    fn ensure_no_interrupted_fetch(&mut self) -> Result<()> {
+        if self.fetch_in_flight {
+            self.abandoned_statements.clear();
+            self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+            return Err(Error::InvalidState(
+                "a cursor fetch was interrupted before its reply was read; the connection \
+                 was discarded"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Records the statement of a row stream or scroll cursor dropped before its end, for
+    /// [`release_abandoned_statements`](Self::release_abandoned_statements). `release`
+    /// also releases the statement; otherwise only its cursor is closed.
+    pub(crate) fn abandon_statement(&mut self, stmt_id: u16, release: bool) {
+        self.abandoned_statements.push((stmt_id, release));
+    }
+
+    /// Closes the cursors and releases the statements of dropped streams and cursors. A
+    /// server rejection (for example a cursor a commit already closed) is logged and
+    /// ignored; transport and protocol errors end the operation.
+    async fn release_abandoned_statements(&mut self) -> Result<()> {
+        for (stmt_id, release) in std::mem::take(&mut self.abandoned_statements) {
+            self.open_cursors.remove(&stmt_id);
+            let mut opcodes = vec![Opcode::Close];
+            if release {
+                self.scroll_statements.remove(&stmt_id);
+                opcodes.push(Opcode::Release);
+            }
+            for opcode in opcodes {
+                match self.send_stmt_control(stmt_id, opcode).await {
+                    Ok(()) => {}
+                    Err(err @ Error::Server { .. }) => {
+                        debug!("{opcode:?} of abandoned statement {stmt_id} rejected: {err}");
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks a cursor fetch as started; fails (and discards) if an earlier one was dropped
+    /// mid-reply.
+    fn start_fetch(&mut self) -> Result<()> {
+        self.ensure_not_discarded()?;
+        self.ensure_no_interrupted_fetch()?;
+        self.fetch_in_flight = true;
+        Ok(())
+    }
+
     /// Returns the current connection state.
     pub fn state(&self) -> ConnectionState {
         self.state
@@ -938,7 +1013,7 @@ impl Connection {
     /// Returns [`Error::InvalidState`] for a discarded connection and any I/O or protocol
     /// error of the round trip.
     pub async fn ping(&mut self) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         match self.prepare("SELECT FIRST 1 1 FROM systables").await {
             Ok(stmt) => self.close_statement(stmt.id()).await,
             Err(Error::Server { sqlcode, .. }) => {
@@ -1684,7 +1759,7 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::Server`] if syntax error, missing table, or permission denied occurs.
     pub async fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.prepare_internal(sql, false).await
     }
 
@@ -1698,7 +1773,7 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::Server`] or [`Error::Protocol`] if preparation fails.
     pub async fn prepare_generated_keys(&mut self, sql: &str) -> Result<PreparedStatement> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.prepare_internal(sql, true).await
     }
 
@@ -1707,7 +1782,7 @@ impl Connection {
         sql: &str,
         request_generated_keys: bool,
     ) -> Result<PreparedStatement> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.drain_pending_turns().await?;
 
         let qmarks = crate::statement::sql_lexer::count_sql_placeholders(sql)?;
@@ -1784,7 +1859,7 @@ impl Connection {
         &mut self,
         stmt: &PreparedStatement,
     ) -> Result<DescriptorSnapshot> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if !self.is_alive() {
             return Err(Error::InvalidState(
                 "connection is not ready for parameter description".into(),
@@ -1849,7 +1924,7 @@ impl Connection {
         sql: &str,
         buffer_bytes: usize,
     ) -> Result<InsertCursor<'a>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let stmt = self.prepare(sql).await?;
         let row_size = match validate_insert_cursor_statement(&stmt, buffer_bytes) {
             Ok(sz) => sz,
@@ -1924,7 +1999,7 @@ impl Connection {
         row_count: usize,
         payload: &[u8],
     ) -> Result<InsertFlushResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let size_u16 = u16::try_from(row_size)
             .map_err(|_| Error::OutOfRange("insert row_size exceeds u16".into()))?;
         let count_u16 = u16::try_from(row_count)
@@ -2010,7 +2085,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn execute(&mut self, sql: &str) -> Result<ExecuteResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
 
@@ -2224,7 +2299,7 @@ impl Connection {
         stmt: &PreparedStatement,
         params: &[crate::statement::ParameterValue],
     ) -> Result<ExecuteResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if stmt.is_query() {
             return Err(Error::InvalidState(
                 "execute_stmt cannot run a statement that returns rows; use query_stmt".into(),
@@ -2251,7 +2326,7 @@ impl Connection {
     /// [`ParamMode::In`](crate::statement::ParamMode::In); use
     /// [`CallStatement::set_param_mode`] beforehand if some placeholders are `OUT`/`INOUT`.
     pub async fn call_prepare(&mut self, sql: &str) -> Result<CallStatement> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let stmt = self.prepare(sql).await?;
         Ok(CallStatement::new(stmt))
     }
@@ -2271,7 +2346,7 @@ impl Connection {
         call: &CallStatement,
         params: &[crate::statement::ParameterValue],
     ) -> Result<CallResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if call.stmt().is_query() {
             let qr = self.query_stmt(call.stmt(), params).await?;
             Ok(CallResult {
@@ -2300,7 +2375,7 @@ impl Connection {
         stmt: &PreparedStatement,
         params: &[crate::statement::ParameterValue],
     ) -> Result<QueryResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.close_cursor_if_open(stmt.id()).await?;
         self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
@@ -2360,7 +2435,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
@@ -2451,7 +2526,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn query_stream(&mut self, sql: &str) -> Result<crate::result::RowStream<'_>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
@@ -2475,7 +2550,7 @@ impl Connection {
         stmt: &PreparedStatement,
         params: &[crate::statement::ParameterValue],
     ) -> Result<crate::result::RowStream<'a>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.close_cursor_if_open(stmt.id()).await?;
         self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
@@ -2493,6 +2568,18 @@ impl Connection {
     /// Fetches the next batch of rows from an open cursor; `fetched` is the number of rows
     /// this cursor has delivered so far.
     pub(crate) async fn fetch_turn(
+        &mut self,
+        stmt_id: u16,
+        columns: &[crate::result::ColumnInfo],
+        fetched: usize,
+    ) -> Result<TurnResult> {
+        self.start_fetch()?;
+        let turn = self.fetch_turn_on_wire(stmt_id, columns, fetched).await;
+        self.fetch_in_flight = false;
+        turn
+    }
+
+    async fn fetch_turn_on_wire(
         &mut self,
         stmt_id: u16,
         columns: &[crate::result::ColumnInfo],
@@ -2555,6 +2642,21 @@ impl Connection {
     /// column preamble C conditionally sends here, consistent with `fetch_turn`/`query_stmt`
     /// already omitting it for ordinary `SQ_NFETCH` fetches in this port.
     pub(crate) async fn sfetch_turn(
+        &mut self,
+        stmt_id: u16,
+        columns: &[crate::result::ColumnInfo],
+        direction: u16,
+        index: i32,
+    ) -> Result<TurnResult> {
+        self.start_fetch()?;
+        let turn = self
+            .sfetch_turn_on_wire(stmt_id, columns, direction, index)
+            .await;
+        self.fetch_in_flight = false;
+        turn
+    }
+
+    async fn sfetch_turn_on_wire(
         &mut self,
         stmt_id: u16,
         columns: &[crate::result::ColumnInfo],
@@ -2688,7 +2790,7 @@ impl Connection {
     /// [`Error::InvalidState`] otherwise (mirroring `libsqli`'s scrollability being gated on
     /// `statement_type == 2` in `sqli_result_is_server_scrollable`).
     pub async fn query_scrollable(&mut self, sql: &str) -> Result<crate::result::ScrollCursor<'_>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let stmt = self.prepare(sql).await?;
         if !stmt.is_query() {
             // Best-effort release; the misuse is the error worth reporting.
@@ -2715,7 +2817,7 @@ impl Connection {
         stmt: &PreparedStatement,
         params: &[crate::statement::ParameterValue],
     ) -> Result<crate::result::ScrollCursor<'_>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if !stmt.is_query() {
             return Err(Error::InvalidState(
                 "query_stmt_scrollable requires a statement that produces result rows".into(),
@@ -2744,7 +2846,7 @@ impl Connection {
         sql: &str,
         max_retries: u32,
     ) -> Result<PreparedStatement> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let mut attempt: u32 = 0;
         loop {
             match self.prepare(sql).await {
@@ -2774,7 +2876,7 @@ impl Connection {
     /// # Errors
     /// Returns the last error encountered once retries are exhausted or a non-retryable error occurs.
     pub async fn query_with_retry(&mut self, sql: &str, max_retries: u32) -> Result<QueryResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let read_only = is_read_only_sql(sql);
         let mut attempt: u32 = 0;
         loop {
@@ -2813,7 +2915,7 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
         max_retries: u32,
     ) -> Result<ExecuteResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let mut attempt: u32 = 0;
         loop {
             match self.execute_stmt(stmt, params).await {
@@ -2866,7 +2968,7 @@ impl Connection {
     /// Returns an I/O or protocol error from the exchange, or the server error if the
     /// server rejects the close.
     pub async fn close_cursor(&mut self, stmt_id: u16) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.open_cursors.remove(&stmt_id);
         self.send_stmt_control(stmt_id, Opcode::Close).await
     }
@@ -2883,7 +2985,7 @@ impl Connection {
     /// Returns an I/O or protocol error from either exchange, or the server error if the
     /// server rejects the release.
     pub async fn close_statement(&mut self, stmt_id: u16) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.open_cursors.remove(&stmt_id);
         self.scroll_statements.remove(&stmt_id);
         match self.send_stmt_control(stmt_id, Opcode::Close).await {
@@ -2942,7 +3044,7 @@ impl Connection {
     /// Returns [`Error::InvalidState`] if a transaction is already in progress (outside ANSI
     /// mode) and any error from `BEGIN WORK`.
     pub async fn transaction(&mut self) -> Result<crate::connection::Transaction<'_>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if !self.ansi_mode {
             self.begin().await?;
         }
@@ -2954,7 +3056,7 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::InvalidState`] if a transaction is already in progress.
     pub async fn begin(&mut self) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if self.in_transaction {
             return Err(Error::InvalidState("Transaction already in progress".into()));
         }
@@ -2977,7 +3079,7 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::InvalidState`] if no transaction is active.
     pub async fn commit(&mut self) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if !self.in_transaction {
             return Err(Error::InvalidState("No active transaction to commit".into()));
         }
@@ -2999,7 +3101,7 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::InvalidState`] if no transaction is active.
     pub async fn rollback(&mut self) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if !self.in_transaction {
             return Err(Error::InvalidState("No active transaction to roll back".into()));
         }
@@ -3024,7 +3126,7 @@ impl Connection {
     /// # Errors
     /// Returns [`Error::InvalidState`] if called while inside an active transaction.
     pub async fn set_isolation_level(&mut self, level: IsolationLevel) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if self.in_transaction {
             return Err(Error::InvalidState(
                 "Isolation level cannot be changed in active transaction".into(),
@@ -3057,7 +3159,7 @@ impl Connection {
     ///
     /// Corresponds to `SET LOCK MODE TO WAIT [n]` or `NOT WAIT`.
     pub async fn set_lock_wait(&mut self, seconds: i32) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let sql = if seconds < 0 {
             "set lock mode to not wait".to_string()
         } else {
@@ -3072,7 +3174,7 @@ impl Connection {
     /// matching `libsqli`'s `savepoint_send_core` guard (applied uniformly to all three
     /// savepoint operations): auto-begins when not in autocommit, otherwise errors.
     async fn ensure_savepoint_txn(&mut self, name: &str) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if name.is_empty() {
             return Err(Error::InvalidArgument(
                 "savepoint name must not be empty".into(),
@@ -3137,7 +3239,7 @@ impl Connection {
     /// * `name` - Identifier for the savepoint.
     /// * `unique` - Whether the savepoint name must be unique within the transaction.
     pub async fn savepoint_set(&mut self, name: &str, unique: bool) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.send_savepoint(Opcode::Sqlisetsvpt, name, Some(unique))
             .await
     }
@@ -3146,7 +3248,7 @@ impl Connection {
     ///
     /// Uses native wire opcode `SQ_SQLIRELSVPT`.
     pub async fn savepoint_release(&mut self, name: &str) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.send_savepoint(Opcode::Sqlirelsvpt, name, None).await
     }
 
@@ -3154,7 +3256,7 @@ impl Connection {
     ///
     /// Uses native wire opcode `SQ_SQLIRBACKSVPT`.
     pub async fn savepoint_rollback(&mut self, name: &str) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.send_savepoint(Opcode::Sqlirbacksvpt, name, None).await
     }
 
@@ -3164,7 +3266,7 @@ impl Connection {
     /// Returns [`Error::InvalidState`] if a batch is already active (batches do not nest,
     /// as in libsqli), and an I/O error if sending fails.
     pub async fn batch_begin(&mut self) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if self.in_batch {
             return Err(Error::InvalidState("batch already active".into()));
         }
@@ -3182,7 +3284,7 @@ impl Connection {
     /// Returns [`Error::InvalidState`] if no batch is active, and an I/O error if sending
     /// fails.
     pub async fn batch_end(&mut self) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if !self.in_batch {
             return Err(Error::InvalidState("no active batch".into()));
         }
@@ -3213,7 +3315,7 @@ impl Connection {
     /// # }
     /// ```
     pub async fn execute_batch(&mut self, sql_statements: &[&str]) -> Result<BatchResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.batch_begin().await?;
 
         let mut items = Vec::with_capacity(sql_statements.len());
@@ -3277,7 +3379,7 @@ impl Connection {
         stmt: &PreparedStatement,
         param_rows: &[Vec<crate::statement::ParameterValue>],
     ) -> Result<BatchResult> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let mut items = Vec::with_capacity(param_rows.len());
         for params in param_rows {
             match self.execute_stmt(stmt, params).await {
@@ -3345,7 +3447,7 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
         operation: &CancelOperation,
     ) -> Result<CancelSnapshot> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
 
         // Only cursor statements are refused, as in libsqli's sqli_execute_cancelable: every
         // other statement type runs as SQ_EXECUTE and can be interrupted.
@@ -3492,7 +3594,7 @@ impl Connection {
         sblob_type: SblobType,
         options: &SblobOptions,
     ) -> Result<SblobHandle> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if !self.is_alive() {
             return Err(Error::InvalidState(
                 "connection is not ready for smartblob create".into(),
@@ -3728,7 +3830,7 @@ impl Connection {
     /// digits (it is placed into SQL text, so nothing else may pass); otherwise any server
     /// or I/O error, e.g. -937 for a locator the server cannot convert.
     pub async fn sblob_open(&mut self, locator_hex: &str, mode: SblobOpenMode) -> Result<i32> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if locator_hex.is_empty()
             || !locator_hex.len().is_multiple_of(2)
             || !locator_hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -3752,7 +3854,7 @@ impl Connection {
     /// for a NULL descriptor; [`Error::Protocol`] for a negative one; the
     /// [`get_i32`](crate::Row::get_i32) errors for a column that is not an integer.
     pub async fn sblob_open_query(&mut self, sql: &str) -> Result<i32> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let res = self.query(sql).await?;
         let row = res.rows.first().ok_or(Error::Eof)?;
         let lofd = row.get_i32(0)?.ok_or(Error::NullValue)?;
@@ -3766,7 +3868,7 @@ impl Connection {
 
     /// Closes an open Smart Large Object descriptor handle.
     pub async fn sblob_close(&mut self, lofd: i32) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let sql = format!("SELECT ifx_lo_close({lofd}) FROM sysmaster:sysdual");
         let _ = self.query(&sql).await?;
         Ok(())
@@ -3797,7 +3899,7 @@ impl Connection {
     /// Any server or I/O error of the close or the release. A failed close does not stop
     /// the release.
     pub async fn sblob_release(&mut self, mut handle: SblobHandle) -> Result<()> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let closed = self.sblob_close_created(&mut handle).await;
         // The server has ifx_lo_release only for BLOB (a CLOB cast fails with -674); the
         // locator layout is the same for both, so libsqli casts every locator to BLOB. The
@@ -3819,7 +3921,7 @@ impl Connection {
 
     /// Reads up to `max_bytes` from an open Smart Large Object descriptor using SQ_LODATA (subCom = 0).
     pub async fn sblob_read(&mut self, lofd: i32, max_bytes: usize) -> Result<Vec<u8>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if max_bytes == 0 {
             return Ok(Vec::new());
         }
@@ -3906,7 +4008,7 @@ impl Connection {
         offset: i64,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         self.sblob_read_seek_whence(lofd, offset, SblobSeekWhence::Cur, max_bytes)
             .await
     }
@@ -3923,7 +4025,7 @@ impl Connection {
         whence: SblobSeekWhence,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if max_bytes == 0 {
             return Ok(Vec::new());
         }
@@ -4013,7 +4115,7 @@ impl Connection {
     /// through the same `lofd` reports a zero file size, and the data only becomes visible
     /// through the locator after [`sblob_close`](Self::sblob_close).
     pub async fn sblob_write(&mut self, lofd: i32, data: &[u8]) -> Result<usize> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -4160,7 +4262,7 @@ impl Connection {
         &'a mut self,
         locator_hex: &str,
     ) -> Result<SblobReadCursor<'a>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let lofd = self.sblob_open(locator_hex, SblobOpenMode::ReadOnly).await?;
         Ok(SblobReadCursor::new(self, lofd))
     }
@@ -4170,7 +4272,7 @@ impl Connection {
     /// `sblob_*` family (`sblob_open`/`sblob_close`/`sblob_read`/`sblob_write`/
     /// `sblob_create`) instead of standing out as `read_sblob`.
     pub async fn sblob_read_by_locator(&mut self, locator_hex: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        self.ensure_not_discarded()?;
+        self.begin_op().await?;
         let lofd = self.sblob_open(locator_hex, SblobOpenMode::ReadOnly).await?;
         let res = self.sblob_read(lofd, max_bytes).await;
         let _ = self.sblob_close(lofd).await;
@@ -4365,6 +4467,8 @@ pub(crate) mod protocol_hardening_tests {
             lo_create_dbname: Vec::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
             open_cursors: HashMap::new(),
+            abandoned_statements: Vec::new(),
+            fetch_in_flight: false,
             scroll_statements: HashSet::new(),
             ansi_mode: false,
         }

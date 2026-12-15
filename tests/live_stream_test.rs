@@ -37,6 +37,7 @@ async fn test_live_row_streaming() {
 
     // After stream reaches EOF, next() returns None
     assert!(stream.next().await.unwrap().is_none());
+    drop(stream);
 
     // Connection can be used for subsequent queries immediately
     let res = conn.query("SELECT FIRST 1 tabname FROM systables").await.expect("query after stream");

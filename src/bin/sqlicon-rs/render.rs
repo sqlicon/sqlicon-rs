@@ -273,7 +273,7 @@ pub(crate) fn render_result(
 pub(crate) async fn render_stream(
     out: &mut dyn Write,
     rt: &ShellRuntime,
-    stream: &mut sqlicon_rs::RowStream<'_>,
+    mut stream: sqlicon_rs::RowStream<'_>,
 ) -> Result<u64, sqlicon_rs::Error> {
     let mut renderer = RowRenderer::new(rt, stream.columns());
     renderer.begin(out)?;
@@ -281,7 +281,7 @@ pub(crate) async fn render_stream(
     while let Some(row) = stream.next().await? {
         renderer.row(out, &row)?;
         // Checked between rows only: dropping a fetch in flight would desynchronize the
-        // connection. Closing the cursor afterwards keeps it usable.
+        // connection (and discard it). Closing the cursor afterwards keeps it usable.
         if rt.interrupts.pending() {
             interrupted = true;
             break;
