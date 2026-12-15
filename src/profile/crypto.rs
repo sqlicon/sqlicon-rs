@@ -19,13 +19,14 @@ fn get_platform_key_material() -> Result<String> {
         "/var/lib/dbus/machine-id",
         "/sys/class/dmi/id/product_uuid",
     ] {
-        if Path::new(path).exists() {
-            if let Ok(content) = fs::read_to_string(path) {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
-                    let uid = unsafe { libc::getuid() };
-                    return Ok(format!("{trimmed}:{uid}"));
-                }
+        if Path::new(path).exists()
+            && let Ok(content) = fs::read_to_string(path)
+        {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                // SAFETY: getuid has no preconditions and cannot fail.
+                let uid = unsafe { libc::getuid() };
+                return Ok(format!("{trimmed}:{uid}"));
             }
         }
     }
@@ -90,13 +91,12 @@ pub fn decrypt_profile_secret(b64: &str) -> Result<String> {
         .decode(b64)
         .map_err(|e| Error::Protocol(format!("Invalid base64 in profile password: {e}")))?;
 
-    if packed.len() < 28 {
+    let Some((nonce_bytes, rest)) = packed.split_first_chunk::<12>() else {
         return Err(Error::Protocol("Profile secret payload too short".into()));
-    }
-
-    let nonce_bytes = &packed[0..12];
-    let tag_bytes = &packed[12..28];
-    let cipher_bytes = &packed[28..];
+    };
+    let Some((tag_bytes, cipher_bytes)) = rest.split_first_chunk::<16>() else {
+        return Err(Error::Protocol("Profile secret payload too short".into()));
+    };
 
     // Aes256Gcm in the Rust `aead` crate expects `[ciphertext..., tag...]`
     let mut combined = Vec::with_capacity(cipher_bytes.len() + tag_bytes.len());
@@ -106,7 +106,7 @@ pub fn decrypt_profile_secret(b64: &str) -> Result<String> {
     let key = derive_profile_key()?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| Error::Protocol(format!("Failed to initialize AES-GCM cipher: {e}")))?;
-    let nonce = Nonce::<Aes256Gcm>::from_slice(nonce_bytes);
+    let nonce = Nonce::<Aes256Gcm>::from_slice(nonce_bytes.as_slice());
 
     let plain_bytes = cipher
         .decrypt(nonce, combined.as_ref())
@@ -137,13 +137,9 @@ pub fn encrypt_profile_secret(plain: &str) -> Result<String> {
         .encrypt(nonce, plain.as_bytes())
         .map_err(|e| Error::Protocol(format!("Failed to encrypt password: {e}")))?;
 
-    if encrypted.len() < 16 {
+    let Some((cipher_bytes, tag_bytes)) = encrypted.split_last_chunk::<16>() else {
         return Err(Error::Protocol("Encrypted payload too short".into()));
-    }
-
-    let split_pos = encrypted.len() - 16;
-    let cipher_bytes = &encrypted[..split_pos];
-    let tag_bytes = &encrypted[split_pos..];
+    };
 
     // Pack as: [nonce: 12][tag: 16][ciphertext...]
     let mut packed = Vec::with_capacity(12 + 16 + cipher_bytes.len());

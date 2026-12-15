@@ -3462,23 +3462,30 @@ static ISAM_FALLBACK_TABLE: &[(i32, &str)] = &[
 ];
 
 pub fn lookup_error_message(code: i32) -> Option<String> {
-    if let Ok(idx) = CODE_TABLE.binary_search_by_key(&code, |&(c, _)| c) {
-        return decode_entry(CODE_TABLE[idx].1 as usize);
+    if let Some(offset) = code_table_offset(code) {
+        return decode_entry(offset);
     }
-    if let Some(negated) = code.checked_neg().filter(|&n| n != 0) {
-        if let Ok(idx) = CODE_TABLE.binary_search_by_key(&negated, |&(c, _)| c) {
-            return decode_entry(CODE_TABLE[idx].1 as usize);
-        }
+    if let Some(negated) = code.checked_neg().filter(|&n| n != 0)
+        && let Some(offset) = code_table_offset(negated)
+    {
+        return decode_entry(offset);
     }
     if let Some(msg) = sql_fallback_lookup(code) {
         return Some(msg.to_string());
     }
-    if code != 0 {
-        if let Some(msg) = isam_fallback_lookup(code) {
-            return Some(msg.to_string());
-        }
+    if code != 0
+        && let Some(msg) = isam_fallback_lookup(code)
+    {
+        return Some(msg.to_string());
     }
     None
+}
+
+/// The `MSG_BLOB` offset of `code`'s message, if `CODE_TABLE` has the code.
+fn code_table_offset(code: i32) -> Option<usize> {
+    let idx = CODE_TABLE.binary_search_by_key(&code, |&(c, _)| c).ok()?;
+    let &(_, offset) = CODE_TABLE.get(idx)?;
+    usize::try_from(offset).ok()
 }
 
 fn sql_fallback_lookup(code: i32) -> Option<&'static str> {
@@ -3494,42 +3501,38 @@ fn isam_fallback_lookup(code: i32) -> Option<&'static str> {
 }
 
 fn decode_entry(offset: usize) -> Option<String> {
-    let mut p = offset;
     let mut out = String::new();
-
-    while p < MSG_BLOB.len() && MSG_BLOB[p] != 0 {
-        let b = MSG_BLOB[p];
-        if b == 0x80 {
-            p += 1;
-            if p >= MSG_BLOB.len() {
-                break;
-            }
-            let dict_idx = 127 + MSG_BLOB[p] as usize;
-            if dict_idx < DICT_OFFSETS.len() {
-                let start = DICT_OFFSETS[dict_idx] as usize;
-                let mut end = start;
-                while end < DICT_BLOB.len() && DICT_BLOB[end] != 0 {
-                    end += 1;
-                }
-                out.push_str(&String::from_utf8_lossy(&DICT_BLOB[start..end]));
-            }
-        } else if b >= 0x81 {
-            let dict_idx = (b - 0x81) as usize;
-            if dict_idx < DICT_OFFSETS.len() {
-                let start = DICT_OFFSETS[dict_idx] as usize;
-                let mut end = start;
-                while end < DICT_BLOB.len() && DICT_BLOB[end] != 0 {
-                    end += 1;
-                }
-                out.push_str(&String::from_utf8_lossy(&DICT_BLOB[start..end]));
-            }
-        } else {
-            out.push(b as char);
+    let mut bytes = MSG_BLOB.get(offset..).unwrap_or_default().iter().copied();
+    while let Some(b) = bytes.next() {
+        if b == 0 {
+            break;
         }
-        p += 1;
+        if b == 0x80 {
+            // Escape: the next byte (even a 0) selects one of the dictionary words from 127.
+            let Some(ext) = bytes.next() else {
+                break;
+            };
+            push_dict_word(&mut out, 127 + usize::from(ext));
+        } else if b >= 0x81 {
+            push_dict_word(&mut out, usize::from(b - 0x81));
+        } else {
+            out.push(char::from(b));
+        }
     }
-
     Some(out)
+}
+
+/// Appends dictionary word `dict_idx` (NUL-terminated in `DICT_BLOB`); an unknown index
+/// appends nothing.
+fn push_dict_word(out: &mut String, dict_idx: usize) {
+    let Some(&start) = DICT_OFFSETS.get(dict_idx) else {
+        return;
+    };
+    let word = DICT_BLOB.get(usize::from(start)..).unwrap_or_default();
+    let end = word.iter().position(|&b| b == 0).unwrap_or(word.len());
+    out.push_str(&String::from_utf8_lossy(
+        word.get(..end).unwrap_or_default(),
+    ));
 }
 
 #[cfg(test)]

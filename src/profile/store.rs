@@ -90,13 +90,13 @@ impl Profile {
             params = params.database(db);
         }
         if let Some(ref user) = self.user {
-            if self.password.is_none() {
-                if let Some(ref err) = self.password_decrypt_error {
-                    return Err(Error::Authentication(format!(
-                        "Profile '{}' has a stored password that could not be decrypted: {err}",
-                        self.name
-                    )));
-                }
+            if self.password.is_none()
+                && let Some(ref err) = self.password_decrypt_error
+            {
+                return Err(Error::Authentication(format!(
+                    "Profile '{}' has a stored password that could not be decrypted: {err}",
+                    self.name
+                )));
             }
             let pass = self.password.as_deref().unwrap_or("");
             params = params.credentials(user, pass);

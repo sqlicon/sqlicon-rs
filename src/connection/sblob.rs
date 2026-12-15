@@ -178,12 +178,12 @@ impl SblobOptions {
     /// [`Error::InvalidArgument`] for each rejected field. `open_mode` needs no range
     /// check here: as an `Option<SblobOpenMode>` it cannot hold an invalid value.
     pub fn validate(&self) -> Result<()> {
-        if let Some(sbspace) = &self.sbspace {
-            if sbspace.len() >= 128 {
-                return Err(Error::InvalidArgument(
-                    "sbspace name exceeds maximum length (127)".into(),
-                ));
-            }
+        if let Some(sbspace) = &self.sbspace
+            && sbspace.len() >= 128
+        {
+            return Err(Error::InvalidArgument(
+                "sbspace name exceeds maximum length (127)".into(),
+            ));
         }
         if self.estimated_bytes < -1 || self.maximum_bytes < -1 || self.extent_kib < -1 {
             return Err(Error::InvalidArgument(
@@ -272,25 +272,21 @@ pub(crate) fn build_ifx_lo_spec(options: &SblobOptions) -> [u8; IFX_LO_SPEC_SIZE
     spec[6] = ((flags >> 8) & 0xFF) as u8;
     spec[7] = (flags & 0xFF) as u8;
 
-    write_long_sign_mag(&mut spec[12..24], options.estimated_bytes.max(-1));
-    write_long_sign_mag(&mut spec[24..36], options.maximum_bytes.max(-1));
+    spec[12..24].copy_from_slice(&long_sign_mag(options.estimated_bytes.max(-1)));
+    spec[24..36].copy_from_slice(&long_sign_mag(options.maximum_bytes.max(-1)));
 
-    let uext = options.extent_kib.max(-1) as u32;
-    spec[36] = ((uext >> 24) & 0xFF) as u8;
-    spec[37] = ((uext >> 16) & 0xFF) as u8;
-    spec[38] = ((uext >> 8) & 0xFF) as u8;
-    spec[39] = (uext & 0xFF) as u8;
+    // -1 (server default) goes out as 0xFFFFFFFF, as in libsqli's unsigned cast.
+    spec[36..40].copy_from_slice(&options.extent_kib.max(-1).cast_unsigned().to_be_bytes());
 
     if let Some(sbspace) = &self_sbspace(options) {
-        let bytes = sbspace.as_bytes();
-        let len = bytes.len().min(127);
-        spec[40..40 + len].copy_from_slice(&bytes[..len]);
+        // At most 127 name bytes from offset 40; the NUL after them is already in place.
+        for (dst, src) in spec.iter_mut().skip(40).zip(sbspace.bytes().take(127)) {
+            *dst = src;
+        }
     }
 
     // rawColDescriptor (428 bytes starting at offset 168): offsets 404..411 are -1.
-    for k in 404..=411 {
-        spec[168 + k] = 0xFF;
-    }
+    spec[168 + 404..=168 + 411].fill(0xFF);
 
     spec
 }
@@ -302,23 +298,11 @@ fn self_sbspace(options: &SblobOptions) -> Option<&String> {
 /// Informix sign-magnitude 8-byte integer encoding (`write_long_sign_mag` in `sqli_sblob.c`):
 /// low 32 bits big-endian, high 32 bits big-endian, then a 2-byte sign (`0x0001`/`0xFFFF`)
 /// and two zero bytes.
-fn write_long_sign_mag(dest: &mut [u8], val: i64) {
+fn long_sign_mag(val: i64) -> [u8; 12] {
     let sign: u16 = if val < 0 { 0xFFFF } else { 0x0001 };
-    let mag = val.unsigned_abs();
-    let low32 = (mag & 0xFFFF_FFFF) as u32;
-    let high32 = (mag >> 32) as u32;
-    dest[0] = ((low32 >> 24) & 0xFF) as u8;
-    dest[1] = ((low32 >> 16) & 0xFF) as u8;
-    dest[2] = ((low32 >> 8) & 0xFF) as u8;
-    dest[3] = (low32 & 0xFF) as u8;
-    dest[4] = ((high32 >> 24) & 0xFF) as u8;
-    dest[5] = ((high32 >> 16) & 0xFF) as u8;
-    dest[6] = ((high32 >> 8) & 0xFF) as u8;
-    dest[7] = (high32 & 0xFF) as u8;
-    dest[8] = ((sign >> 8) & 0xFF) as u8;
-    dest[9] = (sign & 0xFF) as u8;
-    dest[10] = 0;
-    dest[11] = 0;
+    let [h0, h1, h2, h3, l0, l1, l2, l3] = val.unsigned_abs().to_be_bytes();
+    let [s0, s1] = sign.to_be_bytes();
+    [l0, l1, l2, l3, h0, h1, h2, h3, s0, s1, 0, 0]
 }
 
 #[cfg(test)]
@@ -365,15 +349,41 @@ mod tests {
     }
 
     #[test]
+    fn ifx_lo_spec_negative_sizes_and_long_names() {
+        let spec = build_ifx_lo_spec(&SblobOptions {
+            estimated_bytes: -1,
+            maximum_bytes: 0x1_2345_6789,
+            extent_kib: -1,
+            sbspace: Some("s".repeat(200)),
+            ..SblobOptions::default()
+        });
+        assert_eq!(&spec[12..24], &[0, 0, 0, 1, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0]);
+        assert_eq!(
+            &spec[24..36],
+            &[0x23, 0x45, 0x67, 0x89, 0, 0, 0, 1, 0x00, 0x01, 0, 0]
+        );
+        assert_eq!(&spec[36..40], &[0xFF; 4]);
+        assert!(spec[40..167].iter().all(|&b| b == b's'));
+        assert_eq!(spec[167], 0, "the name is cut at 127 bytes");
+        assert!(spec[168..572].iter().all(|&b| b == 0));
+        assert_eq!(&spec[572..580], &[0xFF; 8]);
+        assert!(spec[580..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn option_validation_rejects_out_of_range_values() {
         // open_mode has no out-of-range case anymore: Option<SblobOpenMode> cannot
         // represent an invalid value, so there's nothing left to reject here.
-        let mut opts = SblobOptions::default();
-        opts.sbspace = Some("x".repeat(128));
+        let opts = SblobOptions {
+            sbspace: Some("x".repeat(128)),
+            ..SblobOptions::default()
+        };
         assert!(matches!(opts.validate(), Err(Error::InvalidArgument(_))));
 
-        let mut opts = SblobOptions::default();
-        opts.extent_kib = -2;
+        let opts = SblobOptions {
+            extent_kib: -2,
+            ..SblobOptions::default()
+        };
         assert!(matches!(opts.validate(), Err(Error::InvalidArgument(_))));
 
         assert!(SblobOptions::default().validate().is_ok());

@@ -312,7 +312,7 @@ fn token_equals(lhs: &str, rhs: &str) -> bool {
     lhs.chars()
         .filter(|&c| filter(c))
         .zip(rhs.chars().filter(|&c| filter(c)))
-        .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+        .all(|(a, b)| a.eq_ignore_ascii_case(&b))
         && lhs.chars().filter(|&c| filter(c)).count()
             == rhs.chars().filter(|&c| filter(c)).count()
 }
@@ -334,16 +334,17 @@ pub fn resolve_codeset(codeset: &str) -> Option<CharsetSpec> {
             }
         }
 
-        if let Some(num) = numeric {
-            if num == entry.gls_csid || num == entry.windows_codepage as i32 {
-                return Some(CharsetSpec {
-                    canonical_name: entry.canonical_name,
-                    windows_codepage: entry.windows_codepage,
-                    gls_csid: entry.gls_csid,
-                    encoding: entry.encoding,
-                    oem_codec: entry.oem_codec.clone(),
-                });
-            }
+        if let Some(num) = numeric
+            && (num == entry.gls_csid
+                || u32::try_from(num).is_ok_and(|n| n == entry.windows_codepage))
+        {
+            return Some(CharsetSpec {
+                canonical_name: entry.canonical_name,
+                windows_codepage: entry.windows_codepage,
+                gls_csid: entry.gls_csid,
+                encoding: entry.encoding,
+                oem_codec: entry.oem_codec.clone(),
+            });
         }
     }
 
@@ -359,7 +360,7 @@ pub fn resolve_locale(locale: &str) -> Option<CharsetSpec> {
         locale
     };
 
-    let token = token.split(|c| c == '@' || c == '/').next()?;
+    let token = token.split(['@', '/']).next()?;
     if token.is_empty() {
         return None;
     }
@@ -414,10 +415,10 @@ fn spec_for(db_locale: Option<&str>) -> Result<CharsetSpec> {
 /// `db_locale` names an unknown codeset, and [`Error::Protocol`] for a known codeset without
 /// a codec in this build.
 pub fn decode_wire_string<'a>(bytes: &'a [u8], db_locale: Option<&str>) -> Result<Cow<'a, str>> {
-    if bytes.is_ascii() {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            return Ok(Cow::Borrowed(s));
-        }
+    if bytes.is_ascii()
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return Ok(Cow::Borrowed(s));
     }
     decode_with_spec(bytes, &spec_for(db_locale)?)
 }

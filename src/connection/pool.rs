@@ -216,14 +216,26 @@ pub struct PooledConnection {
 impl std::ops::Deref for PooledConnection {
     type Target = Connection;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "`conn` is Some from construction until Drop takes it; Deref cannot run after"
+    )]
     fn deref(&self) -> &Self::Target {
-        self.conn.as_ref().expect("pooled connection deref")
+        self.conn
+            .as_ref()
+            .expect("pooled connection is only taken in Drop")
     }
 }
 
 impl std::ops::DerefMut for PooledConnection {
+    #[expect(
+        clippy::expect_used,
+        reason = "`conn` is Some from construction until Drop takes it; DerefMut cannot run after"
+    )]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.conn.as_mut().expect("pooled connection deref_mut")
+        self.conn
+            .as_mut()
+            .expect("pooled connection is only taken in Drop")
     }
 }
 
@@ -267,14 +279,14 @@ impl Drop for PooledConnection {
         // idle_queue, opening a brand-new connection and exceeding `max_connections`. Pushing
         // back synchronously here (a plain std::sync::Mutex push, no network I/O) closes that
         // window, matching libsqli's fixed-size slot array, which cannot be over-provisioned.
-        if let Some(conn) = self.conn.take() {
-            if conn.is_alive() {
-                let mut q = self.pool.lock_idle_queue();
-                q.push_back(IdleConnection {
-                    conn,
-                    last_used: Instant::now(),
-                });
-            }
+        if let Some(conn) = self.conn.take()
+            && conn.is_alive()
+        {
+            let mut q = self.pool.lock_idle_queue();
+            q.push_back(IdleConnection {
+                conn,
+                last_used: Instant::now(),
+            });
         }
     }
 }

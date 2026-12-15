@@ -352,9 +352,14 @@ impl ConnectParams {
         let username = if scheme == "informix+onipcstr" && username.is_empty() {
             #[cfg(unix)]
             {
+                // SAFETY: getuid has no preconditions and cannot fail.
                 let uid = unsafe { libc::getuid() };
+                // SAFETY: getpwuid takes any uid; it returns NULL or a pointer to a static
+                // passwd record, which is checked before use.
                 let pw = unsafe { libc::getpwuid(uid) };
                 if !pw.is_null() {
+                    // SAFETY: `pw` is non-NULL and points to the passwd record just returned;
+                    // its pw_name is a NUL-terminated C string, copied out at once.
                     let c_str = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) };
                     c_str.to_string_lossy().to_string()
                 } else {
@@ -397,11 +402,11 @@ fn percent_decode(s: &str) -> String {
             let h2 = bytes.next();
             if let (Some(c1), Some(c2)) = (h1, h2) {
                 let hex_str = [c1, c2];
-                if let Ok(hex_s) = std::str::from_utf8(&hex_str) {
-                    if let Ok(val) = u8::from_str_radix(hex_s, 16) {
-                        out.push(val);
-                        continue;
-                    }
+                if let Ok(hex_s) = std::str::from_utf8(&hex_str)
+                    && let Ok(val) = u8::from_str_radix(hex_s, 16)
+                {
+                    out.push(val);
+                    continue;
                 }
             }
             out.push(b'%');

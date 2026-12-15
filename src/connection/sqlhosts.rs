@@ -225,11 +225,14 @@ mod tests {
         // resolve_path is private; exercise it indirectly via a nonexistent INFORMIXDIR
         // to confirm no panic and an empty (not erroring) result.
         let prev = std::env::var("INFORMIXDIR").ok();
+        // SAFETY: no other test in this crate reads or writes INFORMIXDIR, so no thread
+        // reads the environment variable while it changes.
         unsafe {
             std::env::set_var("INFORMIXDIR", "/nonexistent/informixdir_for_test");
         }
         let entries = parse_sqlhosts(None).unwrap();
         assert!(entries.is_empty());
+        // SAFETY: as above; this restores the previous value.
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("INFORMIXDIR", v),

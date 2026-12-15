@@ -33,6 +33,8 @@ fn send_oob_interrupt(handle: RawIoHandle) -> Result<()> {
 
     #[cfg(unix)]
     {
+        // SAFETY: `handle` is the raw fd of the connection's socket, kept open by the
+        // registration that owns it; the buffer is a live one-byte local and the length is 1.
         let sent = unsafe {
             libc::send(
                 handle,
@@ -51,6 +53,8 @@ fn send_oob_interrupt(handle: RawIoHandle) -> Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Networking::WinSock::{send, MSG_OOB, SOCKET, SOCKET_ERROR};
+        // SAFETY: `handle` is the raw SOCKET of the connection, kept open by the registration
+        // that owns it; the buffer is a live one-byte local and the length is 1.
         let sent = unsafe { send(handle as SOCKET, &interrupt_byte as *const u8, 1, MSG_OOB as i32) };
         if sent != SOCKET_ERROR && sent == 1 {
             Ok(())
@@ -363,7 +367,8 @@ impl CancelRequester {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::os::unix::io::AsRawFd;
