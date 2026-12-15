@@ -12,4 +12,4 @@ pub use insert_cursor::{InsertCursor, InsertFlushResult, MAX_INSERT_BUFFER_BYTES
 pub use param::ParameterValue;
 pub use prepared::PreparedStatement;
 pub use query_builder::{query, Query};
-pub use sql_lexer::split_sql_statements;
+pub use sql_lexer::{is_blank_sql, split_complete_statements, split_sql_statements};

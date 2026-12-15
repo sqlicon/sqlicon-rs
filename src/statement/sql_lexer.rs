@@ -89,8 +89,26 @@ pub(crate) fn is_read_only_sql(sql: &str) -> bool {
 
 /// Splits an Informix SQL script into individual statements terminated by `;`, ignoring
 /// semicolons inside quoted strings (`'...'`, `"..."`), Informix comments (`--`, `/* ... */`,
-/// `{ ... }`), and `CREATE [DBA] PROCEDURE/FUNCTION ... END PROCEDURE/FUNCTION` bodies.
+/// `{ ... }`), and `CREATE [DBA] PROCEDURE/FUNCTION ... END PROCEDURE/FUNCTION` bodies. An
+/// unterminated last statement is returned too; statements that are empty or only comments
+/// are dropped.
 pub fn split_sql_statements(input: &str) -> Vec<String> {
+    let (mut statements, rest) = split_complete_statements(input);
+    if let Some(tail) = input.get(rest..) {
+        let trimmed = tail.trim();
+        if !is_blank_sql(trimmed) {
+            statements.push(trimmed.to_string());
+        }
+    }
+    statements
+}
+
+/// Splits the complete (`;`-terminated) statements off the front of `input`, by the rules
+/// of [`split_sql_statements`], and returns them with the byte offset where the
+/// unterminated rest begins. A shell feeds input line by line and keeps the rest: a `;`
+/// inside an open quote, comment or routine body does not end a statement, and a comment
+/// after the `;` does not keep it from running.
+pub fn split_complete_statements(input: &str) -> (Vec<String>, usize) {
     let bytes = input.as_bytes();
     let mut statements = Vec::new();
     let mut stmt_start: usize = 0;
@@ -115,7 +133,7 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
                     i = i.saturating_add(1);
                     continue;
                 }
-                if !candidate.is_empty() {
+                if !is_blank_sql(candidate) {
                     statements.push(candidate.to_string());
                 }
                 in_routine = false;
@@ -126,14 +144,24 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
         }
     }
 
-    if let Some(tail) = input.get(stmt_start..) {
-        let trimmed = tail.trim();
-        if !trimmed.is_empty() {
-            statements.push(trimmed.to_string());
-        }
-    }
+    (statements, stmt_start)
+}
 
-    statements
+/// Returns `true` if `sql` holds nothing but whitespace and comments (`--`, `/* ... */`,
+/// `{ ... }`), so there is no statement to send.
+pub fn is_blank_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i: usize = 0;
+    while let Some(&b) = bytes.get(i) {
+        i = match b {
+            b'-' if bytes.get(i.saturating_add(1)) == Some(&b'-') => skip_line_comment(bytes, i),
+            b'/' if bytes.get(i.saturating_add(1)) == Some(&b'*') => skip_block_comment(bytes, i),
+            b'{' => skip_curly_comment(bytes, i),
+            _ if b.is_ascii_whitespace() => i.saturating_add(1),
+            _ => return false,
+        };
+    }
+    true
 }
 
 fn starts_routine_definition(sql: &str) -> bool {
@@ -305,5 +333,32 @@ mod tests {
         assert!(stmts[1].starts_with("CREATE PROCEDURE"));
         assert!(stmts[1].ends_with("END PROCEDURE"));
         assert_eq!(stmts[2], "/* block ; */ SELECT 2");
+    }
+
+    #[test]
+    fn complete_statements_leave_the_unterminated_rest() {
+        let input = "SELECT 1; SELECT 'a;";
+        let (stmts, rest) = split_complete_statements(input);
+        assert_eq!(stmts, ["SELECT 1"]);
+        assert_eq!(&input[rest..], " SELECT 'a;");
+
+        // A routine body is incomplete until END PROCEDURE.
+        let routine = "CREATE PROCEDURE p() DEFINE x INT; LET x = 1;";
+        assert_eq!(
+            split_complete_statements(routine),
+            (Vec::<String>::new(), 0)
+        );
+    }
+
+    #[test]
+    fn comment_only_statements_are_dropped() {
+        let input = "SELECT 1; -- note\n";
+        let (stmts, rest) = split_complete_statements(input);
+        assert_eq!(stmts, ["SELECT 1"]);
+        assert!(is_blank_sql(&input[rest..]));
+        assert!(split_sql_statements(input).len() == 1);
+        assert!(split_sql_statements(";; -- only\n; /* x */ { y }").is_empty());
+        assert!(!is_blank_sql("-- c\nSELECT 1"));
+        assert!(is_blank_sql("  /* unterminated"));
     }
 }
