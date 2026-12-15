@@ -325,7 +325,7 @@ fn unpack(bytes: &[u8], range: &WireRange) -> Result<WireFields> {
 
     let negative = (head & POSITIVE_FLAG) == 0;
     if negative {
-        radix_complement(coefficient);
+        radix_complement(coefficient)?;
     }
 
     if coefficient.iter().all(|&b| b == 0) {
@@ -504,7 +504,7 @@ fn pack(fields: &WireFields, range: &WireRange, bytes: &mut [u8]) -> Result<usiz
                         temporary
                             .get_mut(1..range.width)
                             .ok_or_else(capacity_error)?,
-                    );
+                    )?;
                 }
             }
         }

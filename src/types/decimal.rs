@@ -713,7 +713,7 @@ fn encode_coefficient(
     encoded[0] = POSITIVE_FLAG | biased;
     if value.negative {
         encoded[0] ^= 0xFF;
-        radix_complement(encoded.get_mut(1..dtype.width).ok_or_else(capacity)?);
+        radix_complement(encoded.get_mut(1..dtype.width).ok_or_else(capacity)?)?;
     }
 
     Ok(())
@@ -760,7 +760,7 @@ pub fn decimal_decode_wire(bytes: &[u8], descriptor: u16) -> Result<Decimal> {
 
     let negative = (head & POSITIVE_FLAG) == 0;
     if negative {
-        radix_complement(groups);
+        radix_complement(groups)?;
     }
 
     let effective_count = groups
