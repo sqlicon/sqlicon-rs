@@ -453,7 +453,8 @@ impl Row {
     }
 
     /// Returns a character column (CHAR, NCHAR, VARCHAR, NVARCHAR, LVARCHAR, a collection or
-    /// ROW value, or a materialized TEXT/BYTE) as a borrowed `&str`, or `None` if NULL.
+    /// ROW value, or a materialized TEXT) as a borrowed `&str`, or `None` if NULL. BYTE is
+    /// binary; read it with [`get_raw_column`](Self::get_raw_column).
     /// Trailing spaces of CHAR..LVARCHAR values are removed unless the connection turned
     /// that off ([`Connection::set_trim_trailing_spaces`](crate::Connection::set_trim_trailing_spaces)).
     ///
@@ -477,14 +478,14 @@ impl Row {
     }
 
     /// Returns the column value as text, or `None` if NULL, like libsqli's
-    /// `sqli_result_get_string_len`: character columns and materialized TEXT/BYTE are decoded
+    /// `sqli_result_get_string_len`: character columns and materialized TEXT are decoded
     /// from the server's character set (`DB_LOCALE`), with trailing spaces of CHAR..LVARCHAR
     /// values removed as in [`get_str`](Self::get_str); DECIMAL,
     /// MONEY, DATE, DATETIME and INTERVAL are formatted.
     ///
     /// # Errors
     /// [`Error::TypeMismatch`] for other column types (numbers, booleans, smart-LOB
-    /// locators: use the typed getters), decoding errors, [`Error::OutOfRange`] for a bad
+    /// locators: use the typed getters; BYTE: use [`get_raw_column`](Self::get_raw_column)), decoding errors, [`Error::OutOfRange`] for a bad
     /// index.
     pub fn get_string(&self, index: usize) -> Result<Option<String>> {
         let col = self.column_checked(index)?;
@@ -514,7 +515,9 @@ impl Row {
         Ok(Some(self.trim_text(col.col_type, &decoded).to_string()))
     }
 
-    /// Fails with [`Error::TypeMismatch`] unless the column holds character data.
+    /// Fails with [`Error::TypeMismatch`] unless the column holds character data. BYTE is
+    /// binary: decoding it through the database charset would alter the bytes, so it is read
+    /// with [`get_raw_column`](Self::get_raw_column) instead.
     fn require_text_column(&self, index: usize) -> Result<()> {
         let col = self.column_checked(index)?;
         match col.col_type {
@@ -524,7 +527,6 @@ impl Row {
             | ColumnType::NVarChar
             | ColumnType::LVarChar
             | ColumnType::Text
-            | ColumnType::Byte
             | ColumnType::Set
             | ColumnType::MultiSet
             | ColumnType::List
@@ -1261,6 +1263,20 @@ mod tests {
                 "column {index}"
             );
         }
+    }
+
+    /// BYTE is binary: the text getters refuse it instead of pushing it through the
+    /// database charset, while the raw bytes stay readable.
+    #[test]
+    fn byte_columns_are_not_read_as_text() {
+        let mut row = single(ColumnType::Byte, 56, &[0; 56]);
+        row.set_materialized_lob(0, vec![0xFF, 0xFE, 0x00, 0x80, 0xC3]);
+        assert!(matches!(row.get_string(0), Err(Error::TypeMismatch { .. })));
+        assert!(matches!(row.get_str(0), Err(Error::TypeMismatch { .. })));
+        assert_eq!(
+            row.get_raw_column(0).unwrap(),
+            Some(&[0xFF, 0xFE, 0x00, 0x80, 0xC3][..])
+        );
     }
 
     #[test]
