@@ -77,7 +77,7 @@ pub use connection::{
     ServerCapabilities, SslMode, Transaction,
 };
 pub use error::{
-    lookup_error_message, Error, ErrorClass, Result, RetryRecommendation, ServerErrorInfo, Status,
+    lookup_error_message, Error, ErrorClass, Result, RetryRecommendation, Status,
 };
 pub use profile::{Profile, ProfileStore};
 pub use protocol::{Opcode, SlHeader};

@@ -114,14 +114,20 @@ impl fmt::Display for Status {
     }
 }
 
-/// Rich diagnostic information returned by Informix database server errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServerErrorInfo {
-    pub sqlcode: i32,
-    pub isamcode: i32,
-    pub sqlstate: String,
-    pub opcode: Option<u16>,
-    pub message: String,
+/// Formats the readable text of a server error like libsqli's
+/// `format_informix_error_message`: the catalog text for `sqlcode` with the server's
+/// `param` in place of its `%s` (or appended in parentheses), the bare `param` if the code
+/// is not in the catalog, and "server error" if there is neither.
+fn server_detail(sqlcode: i32, param: &str) -> String {
+    match (lookup_error_message(sqlcode), param.is_empty()) {
+        (Some(template), true) => template,
+        (Some(template), false) => match template.split_once("%s") {
+            Some((head, tail)) => format!("{head}{param}{tail}"),
+            None => format!("{template} ({param})"),
+        },
+        (None, false) => param.to_string(),
+        (None, true) => "server error".to_string(),
+    }
 }
 
 /// Idiomatic Rust error type for sqlicon.
@@ -136,7 +142,10 @@ pub enum Error {
     #[error("Buffer too small: needed {needed}, available {available}")]
     BufferTooSmall { needed: usize, available: usize },
 
-    #[error("Server error (SQLCODE {sqlcode}, ISAM {isamcode}): {message}")]
+    /// An error reported by the server. `message` is the text the server sent, which for
+    /// most codes is only the argument of the catalog message (e.g. a table name) or empty;
+    /// `Display` shows the catalog text with it filled in.
+    #[error("Server error (SQLCODE {sqlcode}, ISAM {isamcode}): {}", server_detail(*sqlcode, message))]
     Server {
         sqlcode: i32,
         isamcode: i32,
@@ -316,8 +325,28 @@ impl Error {
         }
     }
 
+    /// Returns the catalog text for the SQLCODE of a server error, with its `%s`
+    /// placeholder unfilled, or `None` for other errors and codes not in the catalog.
+    pub fn sql_message(&self) -> Option<String> {
+        match self {
+            Self::Server { sqlcode, .. } => lookup_error_message(*sqlcode),
+            _ => None,
+        }
+    }
+
+    /// Returns the catalog text for the ISAM code of a server error, or `None` for other
+    /// errors, ISAM code 0 and codes not in the catalog.
+    pub fn isam_message(&self) -> Option<String> {
+        match self {
+            Self::Server { isamcode, .. } if *isamcode != 0 => lookup_error_message(*isamcode),
+            _ => None,
+        }
+    }
+
+    /// Maps the error to the libsqli status code; an I/O timeout is [`Status::Timeout`].
     pub fn status(&self) -> Status {
         match self {
+            Self::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => Status::Timeout,
             Self::Io(_) => Status::IoError,
             Self::Protocol(_) => Status::ProtoError,
             Self::BufferTooSmall { .. } => Status::BufferTooSmall,
@@ -350,6 +379,81 @@ mod tests {
             sqlstate: sqlstate.into(),
             message: String::new(),
         }
+    }
+
+    #[test]
+    fn server_error_display_fills_in_the_catalog_text() {
+        let with_param = Error::Server {
+            sqlcode: -206,
+            isamcode: -111,
+            sqlstate: "42000".into(),
+            message: "nosuchtab".into(),
+        };
+        assert_eq!(
+            with_param.to_string(),
+            "Server error (SQLCODE -206, ISAM -111): The specified table (nosuchtab) is not in the database."
+        );
+        assert_eq!(
+            with_param.sql_message().as_deref(),
+            Some("The specified table (%s) is not in the database.")
+        );
+        assert!(with_param.isam_message().is_some());
+
+        // A catalog text without `%s` gets the server text appended.
+        let appended = Error::Server {
+            sqlcode: -329,
+            isamcode: 0,
+            sqlstate: String::new(),
+            message: "nosuchdb".into(),
+        };
+        assert!(
+            appended
+                .to_string()
+                .ends_with("no system permission. (nosuchdb)"),
+            "{appended}"
+        );
+
+        let template = lookup_error_message(-13).expect("catalog has -13");
+        assert_eq!(
+            server(-13, 0, "").to_string(),
+            format!("Server error (SQLCODE -13, ISAM 0): {template}")
+        );
+        assert_eq!(server(-13, 0, "").isam_message(), None);
+
+        let udr = Error::Server {
+            sqlcode: -937,
+            isamcode: 0,
+            sqlstate: "U0001".into(),
+            message: "blobinput: bad".into(),
+        };
+        assert_eq!(
+            udr.to_string(),
+            "Server error (SQLCODE -937, ISAM 0): User Defined Routine error. (blobinput: bad)"
+        );
+
+        let unknown = Error::Server {
+            sqlcode: -1_999_999,
+            isamcode: 0,
+            sqlstate: String::new(),
+            message: "raw text".into(),
+        };
+        assert!(unknown.to_string().ends_with("): raw text"));
+        assert!(
+            server(-1_999_999, 0, "")
+                .to_string()
+                .ends_with("): server error")
+        );
+    }
+
+    #[test]
+    fn io_timeout_maps_to_timeout_status() {
+        let timeout = Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "t"));
+        assert_eq!(timeout.status(), Status::Timeout);
+        let reset = Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "r",
+        ));
+        assert_eq!(reset.status(), Status::IoError);
     }
 
     /// Every row of the libsqli `sqli_error_classify` table, incl. the cases where the

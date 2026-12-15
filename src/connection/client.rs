@@ -4031,14 +4031,14 @@ impl Connection {
     }
 }
 
-/// The error for an `SQ_LODATA` reply that carries a SQLCODE instead of a size, with the
-/// catalog text as message (the reply carries none).
+/// The error for an `SQ_LODATA` reply that carries a SQLCODE instead of a size. The reply
+/// has no text; `Display` shows the catalog message.
 fn sblob_status_error(sqlcode: i32) -> Error {
     Error::Server {
         sqlcode,
         isamcode: 0,
         sqlstate: String::new(),
-        message: crate::error::lookup_error_message(sqlcode).unwrap_or_default(),
+        message: String::new(),
     }
 }
 

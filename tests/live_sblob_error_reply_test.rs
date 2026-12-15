@@ -9,11 +9,12 @@ const UNKNOWN_LOFD: i32 = 9999;
 
 fn assert_unknown_lofd<T: std::fmt::Debug>(what: &str, result: Result<T, Error>) {
     match result {
-        Err(Error::Server {
-            sqlcode, message, ..
-        }) => {
-            assert_eq!(sqlcode, -12014, "{what}");
-            assert!(message.contains("lofd"), "{what}: {message}");
+        Err(err @ Error::Server { .. }) => {
+            assert!(
+                matches!(err, Error::Server { sqlcode: -12014, .. }),
+                "{what}: {err:?}"
+            );
+            assert!(err.to_string().contains("lofd"), "{what}: {err}");
         }
         other => panic!("{what}: expected -12014, got {other:?}"),
     }
