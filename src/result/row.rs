@@ -960,138 +960,80 @@ impl Row {
         Ok(Some(delivered))
     }
 
-    /// Returns a string representation suitable for table display (or "NULL" if null).
+    /// Returns the value as display text, or `"NULL"` for SQL NULL. Built on the checked
+    /// getters, so a malformed value is an error rather than a fake `"NULL"`:
+    /// text, DECIMAL/MONEY and temporal values as [`get_string`](Self::get_string);
+    /// integers in decimal; FLOAT/SMALLFLOAT in Rust's shortest round-trip form (NaN and
+    /// infinities included); BOOLEAN as `t`/`f`; BYTE data as hex; BLOB/CLOB as the locator
+    /// text the server sends (the form [`Connection::sblob_open`](crate::Connection::sblob_open)
+    /// takes).
+    ///
+    /// # Errors
+    /// Any error of the underlying getter, e.g. [`Error::Protocol`] for a malformed value
+    /// or a column that cannot be located.
     pub fn get_display_value(&self, index: usize) -> Result<String> {
-        let col = self.columns.get(index).ok_or_else(|| {
-            Error::OutOfRange(format!("Column {index} out of range"))
-        })?;
-
-        let raw = match self.get_raw_column(index)? {
-            Some(r) => r,
-            None => return Ok("NULL".to_string()),
-        };
-
-        match col.col_type {
+        let col = self.column_checked(index)?;
+        let text = match col.col_type {
+            ColumnType::SmallInt
+            | ColumnType::Int
+            | ColumnType::Serial
+            | ColumnType::BigInt
+            | ColumnType::BigSerial
+            | ColumnType::Int8
+            | ColumnType::Serial8 => self.get_i64(index)?.map(|v| v.to_string()),
+            ColumnType::Float => self
+                .get_raw_column(index)?
+                .map(|raw| {
+                    let bytes: [u8; 8] = raw
+                        .try_into()
+                        .map_err(|_| Error::Protocol("Invalid Float wire length".into()))?;
+                    Ok::<_, Error>(f64::from_be_bytes(bytes).to_string())
+                })
+                .transpose()?,
+            ColumnType::SmallFloat => self
+                .get_raw_column(index)?
+                .map(|raw| {
+                    let bytes: [u8; 4] = raw
+                        .try_into()
+                        .map_err(|_| Error::Protocol("Invalid SmallFloat wire length".into()))?;
+                    Ok::<_, Error>(f32::from_be_bytes(bytes).to_string())
+                })
+                .transpose()?,
+            ColumnType::Bool | ColumnType::DBoolean => self
+                .get_bool(index)?
+                .map(|v| if v { "t" } else { "f" }.to_string()),
+            ColumnType::Byte => self.get_raw_column(index)?.map(hex_string),
+            // The server sends smart-LOB locators as ASCII hex text, the form sblob_open takes.
+            ColumnType::Blob | ColumnType::Clob => {
+                self.get_raw_column(index)?
+                    .map(|raw| match std::str::from_utf8(raw) {
+                        Ok(text) => text.trim_end().to_string(),
+                        Err(_) => hex_string(raw),
+                    })
+            }
             ColumnType::Char
             | ColumnType::NChar
             | ColumnType::VarChar
             | ColumnType::NVarChar
             | ColumnType::LVarChar
+            | ColumnType::Text
             | ColumnType::Set
             | ColumnType::MultiSet
             | ColumnType::List
             | ColumnType::Row
-            | ColumnType::Collection => {
-                let decoded = crate::types::charset::decode_wire_string(raw, self.db_locale.as_deref())?;
-                Ok(decoded.trim_end().to_string())
+            | ColumnType::Collection
+            | ColumnType::Decimal
+            | ColumnType::Money
+            | ColumnType::Date
+            | ColumnType::DateTime
+            | ColumnType::Interval => self.get_string(index)?,
+            // Never laid out: reading them reports why.
+            ColumnType::Null | ColumnType::Unknown => {
+                self.get_raw_column(index)?;
+                None
             }
-            ColumnType::SmallInt => {
-                if raw.len() == 2 {
-                    Ok(i16::from_be_bytes([raw[0], raw[1]]).to_string())
-                } else {
-                    Ok("NULL".to_string())
-                }
-            }
-            ColumnType::Int | ColumnType::Serial => {
-                if raw.len() == 4 {
-                    Ok(i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string())
-                } else {
-                    Ok("NULL".to_string())
-                }
-            }
-            ColumnType::BigInt | ColumnType::BigSerial => {
-                if raw.len() == 8 {
-                    Ok(i64::from_be_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]).to_string())
-                } else if raw.len() == 4 {
-                    Ok((i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as i64).to_string())
-                } else {
-                    Ok("NULL".to_string())
-                }
-            }
-            ColumnType::Int8 | ColumnType::Serial8 => {
-                match self.get_i64(index)? {
-                    Some(v) => Ok(v.to_string()),
-                    None => Ok("NULL".to_string()),
-                }
-            }
-            ColumnType::Interval => {
-                match crate::types::datetime::interval_decode_wire(raw, col.encoded_length as u16) {
-                    Ok(iv) if !iv.is_null => Ok(iv.to_string()),
-                    _ => Ok("NULL".to_string()),
-                }
-            }
-            ColumnType::Float => {
-                if raw.len() == 8 {
-                    Ok(f64::from_be_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]).to_string())
-                } else {
-                    Ok("NULL".to_string())
-                }
-            }
-            ColumnType::SmallFloat => {
-                if raw.len() == 4 {
-                    Ok(f32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]).to_string())
-                } else {
-                    Ok("NULL".to_string())
-                }
-            }
-            ColumnType::Bool | ColumnType::DBoolean => {
-                if raw.is_empty() {
-                    Ok("NULL".to_string())
-                } else {
-                    Ok(if raw[0] != 0 { "t".to_string() } else { "f".to_string() })
-                }
-            }
-            ColumnType::Date => {
-                match date_decode_wire(raw) {
-                    Ok(d) if !d.is_null => Ok(d.to_string()),
-                    _ => Ok("NULL".to_string()),
-                }
-            }
-            ColumnType::DateTime => {
-                match datetime_decode_wire(raw, col.encoded_length as u16) {
-                    Ok(dt) if !dt.is_null => Ok(dt.to_string()),
-                    _ => Ok("NULL".to_string()),
-                }
-            }
-            ColumnType::Decimal | ColumnType::Money => {
-                match decimal_decode_wire(raw, col.encoded_length as u16) {
-                    Ok(dec) if !dec.is_null => Ok(dec.to_string()),
-                    _ => Ok("NULL".to_string()),
-                }
-            }
-            ColumnType::Blob | ColumnType::Clob => {
-                // Smart LOB locator: already ASCII text string in wire representation
-                if let Ok(s) = std::str::from_utf8(raw) {
-                    Ok(s.trim_end().to_string())
-                } else {
-                    let mut hex = String::with_capacity(raw.len() * 2);
-                    for &b in raw {
-                        use std::fmt::Write;
-                        let _ = write!(hex, "{:02x}", b);
-                    }
-                    Ok(hex)
-                }
-            }
-            ColumnType::Byte => {
-                // Materialized binary data (see `Row::materialized_lobs`): display as hex,
-                // same convention as the BLOB/CLOB locator fallback above.
-                let mut hex = String::with_capacity(raw.len() * 2);
-                for &b in raw {
-                    use std::fmt::Write;
-                    let _ = write!(hex, "{:02x}", b);
-                }
-                Ok(hex)
-            }
-            ColumnType::Text => {
-                // Materialized text data: decode via the same DB_LOCALE charset path as
-                // other text columns, not a raw UTF-8/hex dump.
-                let decoded = crate::types::charset::decode_wire_string(raw, self.db_locale.as_deref())?;
-                Ok(decoded.trim_end().to_string())
-            }
-            _ => {
-                Ok(String::from_utf8_lossy(raw).trim_end().to_string())
-            }
-        }
+        };
+        Ok(text.unwrap_or_else(|| "NULL".to_string()))
     }
 
     /// Returns true if the column value is SQL NULL.
@@ -1101,6 +1043,18 @@ impl Row {
             _ => true,
         }
     }
+}
+
+/// Lower-case hex of `bytes`, as the display form of binary values.
+fn hex_string(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            use std::fmt::Write;
+            // Writing to a String cannot fail.
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 /// Integer types readable by [`Row::get_i64`], with `BOOLEAN` as 0/1 (libsqli `integer_type`).
