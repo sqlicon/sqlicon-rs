@@ -495,21 +495,23 @@ fn write_sq_info() -> Result<BytesMut> {
 }
 
 /// Builds the `SQ_DBOPEN` packet.
-pub fn build_sq_dbopen_packet(db_name: &str) -> BytesMut {
+///
+/// # Errors
+/// Returns [`Error::OutOfRange`] if the database name exceeds the 65535-byte wire field.
+pub fn build_sq_dbopen_packet(db_name: &str) -> Result<BytesMut> {
     let db = if db_name.is_empty() { "informix" } else { db_name };
     let db_bytes = db.as_bytes();
 
     let mut buf = BytesMut::with_capacity(32);
     buf.put_u16(Opcode::Dbopen as u16); // 36
-    buf.put_u16(db_bytes.len() as u16);
-    buf.put_slice(db_bytes);
-    if db_bytes.len() % 2 != 0 {
+    put_counted(&mut buf, db_bytes, "database name")?;
+    if !db_bytes.len().is_multiple_of(2) {
         buf.put_u8(0); // pad to even
     }
     buf.put_u16(0); // flags = 0
     buf.put_u16(Opcode::Eot as u16); // chained SQ_EOT
 
-    buf
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -600,13 +602,23 @@ mod tests {
 
     #[test]
     fn test_build_sq_dbopen() {
-        let packet = build_sq_dbopen_packet("stores7");
+        let packet = build_sq_dbopen_packet("stores7").unwrap();
         assert_eq!(u16::from_be_bytes([packet[0], packet[1]]), Opcode::Dbopen as u16);
         assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 7); // "stores7" len
         assert_eq!(&packet[4..11], b"stores7");
         assert_eq!(packet[11], 0); // padding
         assert_eq!(u16::from_be_bytes([packet[12], packet[13]]), 0); // flags
         assert_eq!(u16::from_be_bytes([packet[14], packet[15]]), Opcode::Eot as u16);
+    }
+
+    #[test]
+    fn sq_dbopen_refuses_a_name_beyond_the_wire_field() {
+        let longest = build_sq_dbopen_packet(&"d".repeat(65535)).unwrap();
+        assert_eq!(longest.len(), 65535 + 9);
+        assert!(matches!(
+            build_sq_dbopen_packet(&"d".repeat(65536)),
+            Err(Error::OutOfRange(_))
+        ));
     }
 
     #[test]

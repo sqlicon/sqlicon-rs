@@ -660,7 +660,7 @@ impl Connection {
         // Step 6: Send SQ_DBOPEN if database name was specified
         if let Some(ref db_name) = params.database {
             debug!("Opening database: {}", db_name);
-            let dbopen_pkt = build_sq_dbopen_packet(db_name);
+            let dbopen_pkt = build_sq_dbopen_packet(db_name)?;
             stream.write_all(&dbopen_pkt).await?;
             stream.flush().await?;
 
