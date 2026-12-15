@@ -81,6 +81,76 @@ fn merge_protocol_capabilities(
     }
 }
 
+/// Runs the PAM challenge-response exchange (libsqli `do_pam_handshake`): sends
+/// `SQ_ACK SQ_EOT`, answers `SQ_CHALLENGE` prompts, and returns once the server sends
+/// `SQ_ACCEPT`, with that group's closing `SQ_EOT` consumed.
+///
+/// # Errors
+/// Returns [`Error::Authentication`] on `SQ_EXIT`, [`Error::Protocol`] on an unexpected
+/// opcode, and any I/O error from the exchange.
+async fn pam_handshake(stream: &mut SqliStream, password: &str) -> Result<()> {
+    debug!("Starting PAM challenge-response authentication");
+    // Send SQ_ACK + SQ_EOT
+    let ack_eot = [0x00, Opcode::Ack as u8, 0x00, Opcode::Eot as u8];
+    stream.write_all(&ack_eot).await?;
+    stream.flush().await?;
+
+    loop {
+        let op = stream.read_u16().await?;
+        if op == Opcode::Accept as u16 {
+            // SQ_ACCEPT closes its group with SQ_EOT. Left unread, that EOT is taken as the
+            // SQ_INFO reply, and SQ_INFO's own EOT then ends the first PREPARE turn early.
+            if stream.peek_u16(PAM_ACCEPT_EOT_WAIT_MS).await? == Some(Opcode::Eot as u16) {
+                let _ = stream.read_u16().await?;
+            }
+            break;
+        } else if op == Opcode::Eot as u16 {
+            // End of a challenge group: the next message follows.
+            continue;
+        } else if op == Opcode::Exit as u16 {
+            return Err(Error::Authentication("Server rejected credentials (SQ_EXIT)".into()));
+        } else if op == Opcode::Challenge as u16 {
+            let mut ch_hdr = [0u8; 6];
+            stream.read_exact(&mut ch_hdr).await?;
+            let style = u16::from_be_bytes([ch_hdr[0], ch_hdr[1]]);
+            let chal_len = u16::from_be_bytes([ch_hdr[4], ch_hdr[5]]) as usize;
+            let to_drain = chal_len + if chal_len % 2 != 0 { 1 } else { 0 };
+            stream.drain(to_drain).await?;
+
+            if style == 3 || style == 4 {
+                // Informational prompt: reply with ACK+EOT
+                let resp = [0x00, Opcode::Ack as u8, 0x00, Opcode::Eot as u8];
+                stream.write_all(&resp).await?;
+                stream.flush().await?;
+            } else {
+                // Password prompt: reply with password
+                let pass_bytes = password.as_bytes();
+                // Exact final size (opcode, length, password, NUL, pad, EOT) so the
+                // buffer never reallocates and leaves a stray copy of the password.
+                let mut resp = bytes::BytesMut::with_capacity(pass_bytes.len() + 8);
+                resp.extend_from_slice(&[0x00, Opcode::Response as u8]);
+                resp.extend_from_slice(&((pass_bytes.len() + 1) as u16).to_be_bytes());
+                resp.extend_from_slice(pass_bytes);
+                resp.extend_from_slice(&[0x00]); // NUL
+                if (pass_bytes.len() + 1) % 2 != 0 {
+                    resp.extend_from_slice(&[0x00]); // Pad
+                }
+                resp.extend_from_slice(&[0x00, Opcode::Eot as u8]);
+                let resp = SecretPacket::from(resp);
+                stream.write_all(resp.as_slice()).await?;
+                stream.flush().await?;
+            }
+        } else {
+            return Err(Error::Protocol(format!("Unexpected opcode in PAM handshake: {op}")));
+        }
+    }
+    Ok(())
+}
+
+/// How long to wait for the `SQ_EOT` that follows `SQ_ACCEPT` (sent in the same packet by
+/// Informix 14.10).
+const PAM_ACCEPT_EOT_WAIT_MS: u64 = 1000;
+
 /// Largest tuple accepted from the server (libsqli `SQLI_MAX_TUPLE_BYTES`).
 const MAX_TUPLE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest DESCRIBE column-name block accepted (libsqli `SQLI_DESCRIPTOR_MAX_BYTES`).
@@ -491,53 +561,7 @@ impl Connection {
 
         // Step 4: PAM Handshake if required
         if caps.has_pam {
-            debug!("Starting PAM challenge-response authentication");
-            // Send SQ_ACK + SQ_EOT
-            let ack_eot = [0x00, Opcode::Ack as u8, 0x00, Opcode::Eot as u8];
-            stream.write_all(&ack_eot).await?;
-            stream.flush().await?;
-
-            loop {
-                let op = stream.read_u16().await?;
-                if op == Opcode::Accept as u16 {
-                    break;
-                } else if op == Opcode::Exit as u16 {
-                    return Err(Error::Authentication("Server rejected credentials (SQ_EXIT)".into()));
-                } else if op == Opcode::Challenge as u16 {
-                    let mut ch_hdr = [0u8; 6];
-                    stream.read_exact(&mut ch_hdr).await?;
-                    let style = u16::from_be_bytes([ch_hdr[0], ch_hdr[1]]);
-                    let chal_len = u16::from_be_bytes([ch_hdr[4], ch_hdr[5]]) as usize;
-                    let to_drain = chal_len + if chal_len % 2 != 0 { 1 } else { 0 };
-                    stream.drain(to_drain).await?;
-
-                    if style == 3 || style == 4 {
-                        // Informational prompt: reply with ACK+EOT
-                        let resp = [0x00, Opcode::Ack as u8, 0x00, Opcode::Eot as u8];
-                        stream.write_all(&resp).await?;
-                        stream.flush().await?;
-                    } else {
-                        // Password prompt: reply with password
-                        let pass_bytes = params.password.as_bytes();
-                        // Exact final size (opcode, length, password, NUL, pad, EOT) so the
-                        // buffer never reallocates and leaves a stray copy of the password.
-                        let mut resp = bytes::BytesMut::with_capacity(pass_bytes.len() + 8);
-                        resp.extend_from_slice(&[0x00, Opcode::Response as u8]);
-                        resp.extend_from_slice(&((pass_bytes.len() + 1) as u16).to_be_bytes());
-                        resp.extend_from_slice(pass_bytes);
-                        resp.extend_from_slice(&[0x00]); // NUL
-                        if (pass_bytes.len() + 1) % 2 != 0 {
-                            resp.extend_from_slice(&[0x00]); // Pad
-                        }
-                        resp.extend_from_slice(&[0x00, Opcode::Eot as u8]);
-                        let resp = SecretPacket::from(resp);
-                        stream.write_all(resp.as_slice()).await?;
-                        stream.flush().await?;
-                    }
-                } else {
-                    return Err(Error::Protocol(format!("Unexpected opcode in PAM handshake: {op}")));
-                }
-            }
+            pam_handshake(&mut stream, &params.password).await?;
         }
 
         // Step 5: Send SQ_INFO
@@ -4441,6 +4465,27 @@ pub(crate) mod protocol_hardening_tests {
         );
         conn.track_transaction_statement(STMT_ROLLBACK_WORK);
         assert!(conn.open_cursors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pam_handshake_consumes_the_eot_after_accept() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut stream = SqliStream::from_unix_stream(client_io);
+        let server = tokio::spawn(async move {
+            let mut ack = [0u8; 4];
+            server_io.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack, [0, Opcode::Ack as u8, 0, Opcode::Eot as u8]);
+            let mut reply = BytesMut::new();
+            reply.put_u16(Opcode::Accept as u16);
+            reply.put_u16(Opcode::Eot as u16);
+            reply.put_u16(0x7777); // marker: first bytes of the next exchange
+            server_io.write_all(&reply).await.unwrap();
+            server_io
+        });
+        pam_handshake(&mut stream, "pw").await.unwrap();
+        let _server_io = server.await.unwrap();
+        assert_eq!(stream.read_u16().await.unwrap(), 0x7777);
     }
 
     #[test]
