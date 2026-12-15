@@ -210,6 +210,13 @@ impl ParameterValue {
         server_type: Option<ColumnType>,
     ) -> Result<()> {
         if !self.is_legacy_lob_override(server_type) {
+            if matches!(self, Self::Bytes(_)) {
+                // Sent inline as type 11 (BYTE), the server waits for blob data that never
+                // comes and the request hangs until the I/O timeout.
+                return Err(Error::InvalidArgument(
+                    "Bytes parameters can only be bound to BYTE or TEXT placeholders".into(),
+                ));
+            }
             return self.encode_into_with_locale(buf, db_locale);
         }
 
@@ -261,6 +268,11 @@ impl ParameterValue {
         Ok(())
     }
 
+    /// Encodes this parameter as an `SQ_BIND` entry without the legacy BYTE/TEXT override.
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfRange`] for values beyond the wire length limits and any error
+    /// from encoding the value for the database locale.
     pub fn encode_into_with_locale(&self, buf: &mut BytesMut, db_locale: Option<&str>) -> Result<()> {
         match self {
             Self::Null => {
@@ -268,10 +280,22 @@ impl ParameterValue {
                 buf.put_u16(0xFFFF); // null indicator = -1
                 buf.put_u16(0); // encoded_length = 0
             }
-            Self::NullTyped(col_type) => {
-                buf.put_u16(*col_type as u16);
-                buf.put_u16(0xFFFF); // null indicator = -1
-                buf.put_u16(0); // encoded_length = 0
+            Self::NullTyped(ColumnType::Blob) => put_null_sblob(buf, SblobType::Blob),
+            Self::NullTyped(ColumnType::Clob) => put_null_sblob(buf, SblobType::Clob),
+            Self::NullTyped(col_type) => put_null(buf, *col_type as u16),
+            // NULL natives carry the null indicator and no data (libsqli); the qualifier is
+            // still validated so a bad one fails whether or not the value is NULL.
+            Self::Decimal(dec, qualifier) if dec.is_null => {
+                decimal_encode_wire(dec, *qualifier, &mut [0u8; 18])?;
+                put_null(buf, ColumnType::Decimal as u16);
+            }
+            Self::DateTime(dt, qualifier) if dt.is_null => {
+                datetime_encode_wire(dt, *qualifier, &mut [0u8; 12])?;
+                put_null(buf, ColumnType::DateTime as u16);
+            }
+            Self::Interval(iv, qualifier) if iv.is_null => {
+                interval_encode_wire(iv, *qualifier, &mut [0u8; 12])?;
+                put_null(buf, ColumnType::Interval as u16);
             }
             Self::Bool(v) => {
                 // Informix accepts "t"/"f" bound as VARCHAR for BOOLEAN columns (matches libsqli).
@@ -391,18 +415,7 @@ impl ParameterValue {
                 }
             }
             Self::Sblob(sblob_type, locator_bytes) => {
-                buf.put_u16(44); // type 44
-                buf.put_u16(0);  // owner length = 0
-                let tname = match sblob_type {
-                    SblobType::Blob => "blob",
-                    SblobType::Clob => "clob",
-                };
-                let tnlen = tname.len() as u16;
-                buf.put_u16(tnlen);
-                buf.put_slice(tname.as_bytes());
-                if (2 + tnlen as usize) % 2 != 0 {
-                    buf.put_u8(0);
-                }
+                put_sblob_type(buf, *sblob_type);
                 buf.put_u16(0); // null indicator = 0
                 buf.put_u16(0); // encoded_length = 0
                 let blen = locator_bytes.len() as u32;
@@ -416,6 +429,38 @@ impl ParameterValue {
         Ok(())
     }
 }
+
+/// Writes a NULL bind entry: type, null indicator -1, encoded length 0 (libsqli
+/// `build_bind_msg` for `is_null`).
+fn put_null(buf: &mut BytesMut, wire_type: u16) {
+    buf.put_u16(wire_type);
+    buf.put_u16(0xFFFF); // null indicator = -1
+    buf.put_u16(0); // encoded_length = 0
+}
+
+/// Writes the smart-LOB type header: type 44, empty owner, type name `blob`/`clob`.
+fn put_sblob_type(buf: &mut BytesMut, sblob_type: SblobType) {
+    let tname: &[u8] = match sblob_type {
+        SblobType::Blob => b"blob",
+        SblobType::Clob => b"clob",
+    };
+    buf.put_u16(SBLOB_WIRE_TYPE);
+    buf.put_u16(0); // owner length = 0
+    // Both names are 4 bytes: no padding needed after the 2-byte length prefix.
+    buf.put_u16(4);
+    buf.put_slice(tname);
+}
+
+/// A NULL smart LOB is bound as type 44 with its type name, as libsqli does; a bare BLOB
+/// or CLOB type code (102/101) is rejected by the server with -22555.
+fn put_null_sblob(buf: &mut BytesMut, sblob_type: SblobType) {
+    put_sblob_type(buf, sblob_type);
+    buf.put_u16(0xFFFF); // null indicator = -1
+    buf.put_u16(0); // encoded_length = 0
+}
+
+/// Extended-type wire code used for smart-LOB parameters.
+const SBLOB_WIRE_TYPE: u16 = 44;
 
 #[cfg(test)]
 mod from_impl_tests {
@@ -530,9 +575,11 @@ mod legacy_lob_bind_tests {
 
     #[test]
     fn no_server_type_falls_back_to_default_encoding() {
-        let p = ParameterValue::Bytes(vec![9, 9]);
+        // Bytes without a BYTE/TEXT placeholder are rejected instead (see
+        // bytes_bind_only_against_legacy_lob_placeholders).
+        let p = ParameterValue::String("ab".into());
         let entry = encode(&p, None);
-        assert_eq!(u16::from_be_bytes([entry[0], entry[1]]), 11); // SQLI_TYPE_BYTE default
+        assert_eq!(u16::from_be_bytes([entry[0], entry[1]]), 13); // VARCHAR default
         assert_ne!(entry.len(), 6 + 56); // not the 56-byte descriptor path
     }
 
@@ -613,5 +660,66 @@ mod legacy_lob_bind_tests {
         ParameterValue::null_float().encode_into(&mut buf).unwrap();
         assert_eq!(&buf[..], &[0, 3, 0xFF, 0xFF, 0, 0]);
     }
-}
 
+    #[test]
+    fn null_native_values_carry_the_null_indicator() {
+        use crate::types::datetime::{TemporalField, TemporalRange};
+        let range = TemporalRange {
+            first: TemporalField::Year,
+            last: TemporalField::Second,
+            fractional_digits: 0,
+        };
+        let day_to_second = TemporalRange {
+            first: TemporalField::Day,
+            last: TemporalField::Second,
+            fractional_digits: 0,
+        };
+        let cases = [
+            (ParameterValue::Decimal(Decimal::null(), 0x0804), 5u8),
+            (ParameterValue::DateTime(DateTime::null(range), 0x0E0A), 10),
+            (ParameterValue::Interval(Interval::null(day_to_second), 0x094A), 14),
+        ];
+        for (value, wire_type) in cases {
+            let mut buf = BytesMut::new();
+            value.encode_into(&mut buf).unwrap();
+            assert_eq!(&buf[..], &[0, wire_type, 0xFF, 0xFF, 0, 0], "{value:?}");
+        }
+    }
+
+    #[test]
+    fn null_smart_lobs_are_bound_as_extended_type_44() {
+        let mut buf = BytesMut::new();
+        ParameterValue::NullTyped(ColumnType::Blob)
+            .encode_into(&mut buf)
+            .unwrap();
+        assert_eq!(
+            &buf[..],
+            &[0, 44, 0, 0, 0, 4, b'b', b'l', b'o', b'b', 0xFF, 0xFF, 0, 0]
+        );
+        buf.clear();
+        ParameterValue::NullTyped(ColumnType::Clob)
+            .encode_into(&mut buf)
+            .unwrap();
+        assert_eq!(
+            &buf[..],
+            &[0, 44, 0, 0, 0, 4, b'c', b'l', b'o', b'b', 0xFF, 0xFF, 0, 0]
+        );
+    }
+
+    #[test]
+    fn bytes_bind_only_against_legacy_lob_placeholders() {
+        let value = ParameterValue::Bytes(b"abc".to_vec());
+        for server_type in [None, Some(ColumnType::VarChar), Some(ColumnType::Blob)] {
+            let mut buf = BytesMut::new();
+            let err = value
+                .encode_bind_entry(&mut buf, None, server_type)
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument(_)), "{server_type:?}");
+        }
+        let mut buf = BytesMut::new();
+        value
+            .encode_bind_entry(&mut buf, None, Some(ColumnType::Byte))
+            .unwrap();
+        assert_eq!(&buf[..6], &[0, 11, 0, 0, 0, 56]);
+    }
+}
