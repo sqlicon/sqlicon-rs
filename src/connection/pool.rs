@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 use crate::connection::client::Connection;
 use crate::connection::params::ConnectParams;
 use crate::error::{Error, Result};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Configuration options for [`ConnectionPool`].
 #[derive(Debug, Clone)]
@@ -165,12 +165,14 @@ impl ConnectionPool {
                 Some(mut idle) => {
                     // Check idle timeout
                     if idle.last_used.elapsed() > self.inner.options.idle_timeout {
-                        continue; // Discard expired connection and loop for next
+                        retire(idle.conn);
+                        continue;
                     }
 
                     let test_on_borrow = self.inner.options.test_on_borrow;
                     if !prepare_for_reuse(&mut idle.conn, test_on_borrow).await {
-                        continue; // Discard the connection and try the next one.
+                        retire(idle.conn);
+                        continue;
                     }
 
                     return Ok(PooledConnection {
@@ -225,6 +227,17 @@ impl std::ops::DerefMut for PooledConnection {
     }
 }
 
+/// Ends a connection the pool no longer uses with [`Connection::close`] in a background task,
+/// so the acquiring caller does not wait for the farewell. A broken connection is only shut
+/// down there.
+fn retire(conn: Connection) {
+    tokio::spawn(async move {
+        if let Err(err) = conn.close().await {
+            debug!("closing a retired pooled connection failed: {err}");
+        }
+    });
+}
+
 /// Makes an idle connection safe to hand to the next borrower; returns `false` if it must be
 /// discarded instead.
 ///
@@ -273,6 +286,34 @@ mod tests {
     use crate::protocol::opcodes::Opcode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn expired_idle_connections_are_closed_not_dropped() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let options = PoolOptions::default().idle_timeout(Duration::ZERO);
+        let pool = ConnectionPool {
+            inner: Arc::new(PoolInner {
+                // Port 0: replacing the expired connection fails at once.
+                params: ConnectParams::new("127.0.0.1", "0", "srv"),
+                options,
+                idle_queue: Mutex::new(VecDeque::from([IdleConnection {
+                    conn,
+                    last_used: Instant::now(),
+                }])),
+                semaphore: Arc::new(Semaphore::new(1)),
+            }),
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(pool.acquire().await.is_err(), "no server to replace it");
+
+        let mut exit = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), server_io.read_exact(&mut exit))
+            .await
+            .expect("the expired connection was dropped without SQ_EXIT")
+            .unwrap();
+        assert_eq!(exit, [0, Opcode::Exit as u8]);
+    }
 
     #[tokio::test]
     async fn reuse_rolls_back_a_transaction_left_open() {
