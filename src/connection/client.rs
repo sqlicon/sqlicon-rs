@@ -476,6 +476,7 @@ impl Connection {
     }
 
     async fn connect_inner(params: ConnectParams) -> Result<Self> {
+        params.check_lengths()?;
         let is_unix_socket = params.service.starts_with('/');
 
         // libsqli (sqli_handshake.c) unconditionally clears the password for
@@ -489,6 +490,9 @@ impl Connection {
         }
         let io_timeout = resolve_io_timeout(params.io_timeout)?;
 
+        // Set when the server answered with a CONREJ carrying svcError 0, which libsqli (and
+        // this port) treat as a soft accept. If the server then hangs up, the error says so.
+        let mut soft_conrej = false;
         let (mut stream, mut caps) = if is_unix_socket {
             #[cfg(unix)]
             {
@@ -559,7 +563,8 @@ impl Connection {
                 SL_TYPE_CONACC => parse_conacc_body(&body)?,
                 SL_TYPE_CONREJ => {
                     let caps = parse_conacc_body(&body)?;
-                    debug!("Server sent CONREJ with soft-accept, continuing");
+                    warn!("server returned CONREJ with svcError=0, continuing");
+                    soft_conrej = true;
                     caps
                 }
                 SL_TYPE_REDIRECT => return Err(Error::Protocol("Server returned redirect".into())),
@@ -574,7 +579,14 @@ impl Connection {
         stream.write_all(&proto_pkt).await?;
         stream.flush().await?;
 
-        let proto_op = stream.read_u16().await?;
+        let after_conrej = |e: Error| match e {
+            Error::Io(io) if soft_conrej => Error::Io(std::io::Error::new(
+                io.kind(),
+                format!("server sent CONREJ (svcError=0), then: {io}"),
+            )),
+            other => other,
+        };
+        let proto_op = stream.read_u16().await.map_err(after_conrej)?;
         if proto_op != Opcode::Protocols as u16 {
             return Err(Error::Protocol(format!(
                 "SQ_PROTOCOLS expected opcode {}, got {}",
@@ -1199,11 +1211,14 @@ impl Connection {
         {
             let col_name = if name_offset < names_buf.len() {
                 let start = name_offset;
+                // Every name is NUL-terminated; libsqli rejects a table without the NUL.
                 let end = names_buf[start..]
                     .iter()
                     .position(|&b| b == 0)
                     .map(|p| start + p)
-                    .unwrap_or(names_buf.len());
+                    .ok_or_else(|| {
+                        Error::Protocol("DESCRIBE column name is not NUL-terminated".into())
+                    })?;
                 let n = self.server_text(&names_buf[start..end]);
                 name_offset = (end + 1).min(names_buf.len());
                 n
@@ -4669,6 +4684,78 @@ pub(crate) mod protocol_hardening_tests {
         put_done_and_eot(&mut wire, 1);
         server_io.write_all(&wire).await.unwrap();
         conn.dispatch_turn(TurnResult::default()).await
+    }
+
+    /// An extended SQ_DESCRIBE with one INT column `id` whose owner and type name are 257
+    /// bytes each (odd, so each is padded), and the names table `names` (`names_len` long).
+    fn extended_describe(names: &[u8]) -> BytesMut {
+        let mut wire = BytesMut::new();
+        wire.put_u16(Opcode::Describe as u16);
+        wire.put_u16(2); // SELECT
+        wire.put_u16(7); // statement id
+        wire.put_u32(0); // cost
+        wire.put_u16(4); // tuple size
+        wire.put_u16(1); // fields
+        wire.put_u32(names.len() as u32);
+        wire.put_u32(0); // field index
+        wire.put_u32(0); // tuple offset
+        wire.put_u16(2); // INT
+        wire.put_u32(0); // extended info
+        for _ in 0..2 {
+            wire.put_u16(257);
+            wire.put_slice(&[b'x'; 257]);
+            wire.put_u8(0); // pad
+        }
+        wire.put_u16(0); // reference
+        wire.put_u16(4); // alignment
+        wire.put_u32(0); // source type
+        wire.put_u32(4); // length
+        wire.put_slice(names);
+        if names.len() % 2 != 0 {
+            wire.put_u8(0);
+        }
+        wire
+    }
+
+    async fn dispatch_extended_describe(wire: BytesMut) -> Result<TurnResult> {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.capabilities.extended_describe = true;
+        server_io.write_all(&wire).await.unwrap();
+        server_io.shutdown().await.unwrap();
+        let result = conn.dispatch_turn(TurnResult::default()).await;
+        drop(server_io);
+        result
+    }
+
+    /// libsqli's `test_dispatch_extended_names_and_padding`.
+    #[tokio::test]
+    async fn extended_describe_names_and_padding_like_libsqli() {
+        let mut wire = extended_describe(b"id\0");
+        put_done_and_eot(&mut wire, 0);
+        let turn = dispatch_extended_describe(wire.clone()).await.unwrap();
+        let col = &turn.columns[0];
+        assert_eq!(col.name, "id");
+        assert_eq!(col.col_type, ColumnType::Int);
+        assert_eq!(col.encoded_length, 4);
+        assert_eq!(col.type_name.as_deref().map(str::len), Some(257));
+
+        // Cut before each padding byte: the reader must fail, not misalign.
+        // Header 18 bytes, field 14, owner length 2: the owner pad is at 34 + 257; then
+        // 1 + 2 + 257 to the type-name pad; then 1 + 12 + 4 + 3 to the names pad.
+        for cut in [291, 551, 567] {
+            assert_eq!(wire[cut], 0, "cut {cut} must be a padding byte");
+            let err = dispatch_extended_describe(BytesMut::from(&wire[..cut]))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Io(_)), "cut at {cut}: {err:?}");
+        }
+
+        // A names table without its NUL is malformed (libsqli: SQLI_PROTO_ERROR).
+        let mut wire = extended_describe(b"idx");
+        put_done_and_eot(&mut wire, 0);
+        let err = dispatch_extended_describe(wire).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err:?}");
     }
 
     #[tokio::test]

@@ -106,6 +106,34 @@ impl Default for ConnectParams {
 }
 
 impl ConnectParams {
+    /// Checks the field lengths libsqli's `sqli_connect` accepts before it opens a socket:
+    /// at most 255 bytes for hostname, server, database, username, password and both
+    /// locales, and 63 for the service.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::InvalidArgument`] naming the first field that is too long.
+    pub(crate) fn check_lengths(&self) -> crate::Result<()> {
+        const FIELD_MAX: usize = 255;
+        const SERVICE_MAX: usize = 63;
+        let database = self.database.as_ref().map_or(0, String::len);
+        let fields = [
+            ("hostname", self.hostname.len(), FIELD_MAX),
+            ("service", self.service.len(), SERVICE_MAX),
+            ("server", self.server.len(), FIELD_MAX),
+            ("database", database, FIELD_MAX),
+            ("username", self.username.len(), FIELD_MAX),
+            ("password", self.password.len(), FIELD_MAX),
+            ("client_locale", self.client_locale.len(), FIELD_MAX),
+            ("db_locale", self.db_locale.len(), FIELD_MAX),
+        ];
+        match fields.iter().find(|(_, len, max)| len > max) {
+            Some((name, _, max)) => Err(crate::Error::InvalidArgument(format!(
+                "{name} exceeds the {max}-byte limit"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub fn new<H: Into<String>, P: Into<String>, S: Into<String>>(
         hostname: H,
         service: P,

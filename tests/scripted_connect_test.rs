@@ -1,0 +1,192 @@
+//! Connect and PAM scenarios from libsqli's `test/test_integration.c`, run against
+//! [`support::ScriptedServer`] instead of a real server.
+
+mod support;
+
+use sqlicon_rs::{Connection, Error};
+use std::time::Duration;
+use support::{Protocols, SL_CONACC, SL_CONREJ, SL_REDIRECT, ScriptedServer, op};
+
+#[tokio::test]
+async fn connect_succeeds_through_a_replayed_handshake() {
+    let server = ScriptedServer::bind().await;
+    let params = server.params();
+    let script = async {
+        let mut peer = server.accept().await;
+        peer.handshake(Protocols::default(), true).await;
+        peer
+    };
+    let (conn, _peer) = tokio::join!(Connection::connect(params), script);
+    let conn = conn.expect("connect");
+    assert!(conn.is_alive());
+}
+
+#[tokio::test]
+async fn fragmented_conacc_is_reassembled() {
+    let server = ScriptedServer::bind().await;
+    let params = server.params();
+    let script = async {
+        let mut peer = server.accept().await;
+        peer.read_sl_packet().await;
+        let conacc = support::sl_packet(SL_CONACC, &support::hex(support::CAPTURED_CONACC));
+        peer.send_fragmented(&conacc, 11).await; // SL header + 5 body bytes first
+        let request = peer.read_group().await;
+        assert_eq!(support::command(&request), op::PROTOCOLS);
+        peer.send(&Protocols::default().reply()).await;
+        peer.accept_info().await;
+        peer.read_group().await; // DBOPEN
+        peer.send(&[support::done(0), support::eot()].concat())
+            .await;
+        peer
+    };
+    let (conn, _peer) = tokio::join!(Connection::connect(params), script);
+    conn.expect("connect");
+}
+
+#[tokio::test]
+async fn conrej_with_svc_error_is_an_authentication_failure() {
+    let server = ScriptedServer::bind().await;
+    let params = server.params();
+    let script = async {
+        let mut peer = server.accept().await;
+        peer.read_sl_packet().await;
+        let conrej = support::sl_packet(SL_CONREJ, &support::conrej_body(255));
+        peer.send_fragmented(&conrej, 9).await;
+        peer
+    };
+    let (conn, _peer) = tokio::join!(Connection::connect(params), script);
+    let err = conn.err().expect("CONREJ must fail the connect");
+    assert!(
+        matches!(&err, Error::Authentication(m) if m.contains("255")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn soft_conrej_then_hangup_names_the_conrej() {
+    let server = ScriptedServer::bind().await;
+    let params = server.params();
+    let script = async {
+        let mut peer = server.accept().await;
+        peer.read_sl_packet().await;
+        peer.send(&support::sl_packet(SL_CONREJ, &support::conrej_body(0)))
+            .await;
+        // libsqli continues after svcError 0; the server then hangs up.
+        drop(peer);
+    };
+    let (conn, ()) = tokio::join!(Connection::connect(params), script);
+    let err = conn.err().expect("the hangup must fail the connect");
+    assert!(
+        matches!(&err, Error::Io(e) if e.to_string().contains("CONREJ (svcError=0)")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn redirect_is_a_protocol_error() {
+    let server = ScriptedServer::bind().await;
+    let params = server.params();
+    let script = async {
+        let mut peer = server.accept().await;
+        peer.read_sl_packet().await;
+        peer.send(&support::sl_packet(SL_REDIRECT, &[0, 127])).await;
+        peer
+    };
+    let (conn, _peer) = tokio::join!(Connection::connect(params), script);
+    let err = conn.err().expect("redirect must fail");
+    assert!(
+        matches!(&err, Error::Protocol(m) if m.contains("redirect")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn connect_to_a_closed_port_is_an_io_error() {
+    let port = {
+        let server = ScriptedServer::bind().await;
+        server.port
+    };
+    let mut params = sqlicon_rs::ConnectParams::new("127.0.0.1", port.to_string(), "ol_test")
+        .credentials("test", "test");
+    params.io_timeout = Some(Duration::from_secs(5));
+    let err = Connection::connect(params).await.err().expect("must fail");
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn oversized_credentials_are_rejected_before_connecting() {
+    let server = ScriptedServer::bind().await;
+    let long = "x".repeat(256);
+    let cases = [
+        server.params().credentials(&long, "test"),
+        server.params().credentials("test", &long),
+        server.params().database(&long),
+        server.params().locales(&long, "en_US.819"),
+        {
+            let mut p = server.params();
+            p.server = long.clone();
+            p
+        },
+    ];
+    for params in cases {
+        let err = Connection::connect(params).await.err().expect("must fail");
+        assert!(
+            matches!(&err, Error::InvalidArgument(m) if m.contains("255-byte")),
+            "{err:?}"
+        );
+    }
+    let mut params = server.params();
+    params.service = "9".repeat(64);
+    let err = Connection::connect(params).await.err().expect("must fail");
+    assert!(
+        matches!(&err, Error::InvalidArgument(m) if m.contains("63-byte")),
+        "{err:?}"
+    );
+    // None of these opened a socket.
+    assert!(!server.connects_within(Duration::from_millis(100)).await);
+}
+
+/// libsqli's PAM test: an informational challenge, then a password challenge answered with
+/// the 255-byte password, then SQ_EXIT. The password response is checked byte for byte.
+///
+/// The bytes differ from libsqli's: this port counts and sends a NUL after the password and
+/// closes the group with SQ_EOT; libsqli sends the bare password and no SQ_EOT. Informix
+/// 14.10 accepts both (verified against the live PAM port).
+#[tokio::test]
+async fn pam_dialog_sends_the_whole_password_and_reports_exit() {
+    let server = ScriptedServer::bind().await;
+    let password = "p".repeat(255);
+    let params = server.params().credentials("test", &password);
+    let script = async {
+        let mut peer = server.accept().await;
+        peer.read_sl_packet().await;
+        peer.send(&support::sl_packet(
+            SL_CONACC,
+            &support::hex(support::CAPTURED_CONACC),
+        ))
+        .await;
+        peer.read_group().await; // SQ_PROTOCOLS
+        let pam = Protocols {
+            pam: true,
+            ..Protocols::default()
+        };
+        peer.send(&pam.reply()).await;
+        let ack = [0, op::ACK as u8, 0, op::EOT as u8];
+        assert_eq!(peer.read_exact(4).await, ack, "PAM start");
+        // Informational challenge (style 3) with a one-byte prompt.
+        peer.send(&[0, 129, 0, 3, 0, 1, 0, 1, b'i', 0]).await;
+        assert_eq!(peer.read_exact(4).await, ack, "informational reply");
+        // Password challenge (style 1) without a prompt.
+        peer.send(&[0, 129, 0, 1, 0, 1, 0, 0]).await;
+        let response = peer.read_exact(262).await;
+        let mut expected = vec![0, op::RESPONSE as u8, 1, 0];
+        expected.extend_from_slice(password.as_bytes());
+        expected.extend_from_slice(&[0, 0, 12]);
+        assert_eq!(response, expected, "password response");
+        peer.send(&op::EXIT.to_be_bytes()).await;
+        peer
+    };
+    let (conn, _peer) = tokio::join!(Connection::connect(params), script);
+    let err = conn.err().expect("SQ_EXIT must fail the login");
+    assert!(matches!(err, Error::Authentication(_)), "{err:?}");
+}
