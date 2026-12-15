@@ -376,3 +376,80 @@ fn test_interval_rejects_out_of_range_fields() {
     let big_hour = Interval { hours: 50, ..base };
     assert!(interval_encode_wire(&big_hour, hour_to_second, &mut buf).is_ok());
 }
+
+#[test]
+fn ranges_with_more_than_nine_fraction_digits_are_rejected_not_a_panic() {
+    use sqlicon_rs::types::datetime::{DateTime, Interval, TemporalField, TemporalRange};
+    let range = TemporalRange {
+        first: TemporalField::Hour,
+        last: TemporalField::Fraction,
+        fractional_digits: 12,
+    };
+    assert!(DateTime::parse("10:30:05.1", range).is_err());
+    assert!(Interval::parse("10:30:05.1", range).is_err());
+    // A value whose range is changed afterwards still displays, capped at nanoseconds.
+    let mut value = DateTime::parse(
+        "10:30:05.1",
+        TemporalRange {
+            fractional_digits: 1,
+            ..range
+        },
+    )
+    .unwrap();
+    value.range = range;
+    assert_eq!(value.to_string(), "10:30:05.100000000");
+}
+
+#[test]
+fn temporal_ranges_are_validated_like_libsqli() {
+    use sqlicon_rs::types::datetime::{TemporalField, TemporalRange};
+    let range = |first, last, fractional_digits| TemporalRange {
+        first,
+        last,
+        fractional_digits,
+    };
+    assert!(
+        range(TemporalField::Year, TemporalField::Fraction, 5)
+            .validate(false)
+            .is_ok()
+    );
+    assert!(
+        range(TemporalField::Year, TemporalField::Fraction, 0)
+            .validate(false)
+            .is_err()
+    );
+    assert!(
+        range(TemporalField::Year, TemporalField::Second, 3)
+            .validate(false)
+            .is_err()
+    );
+    assert!(
+        range(TemporalField::Day, TemporalField::Year, 0)
+            .validate(false)
+            .is_err()
+    );
+    assert!(
+        range(TemporalField::Year, TemporalField::Day, 0)
+            .validate(false)
+            .is_ok()
+    );
+    assert!(
+        range(TemporalField::Year, TemporalField::Day, 0)
+            .validate(true)
+            .is_err()
+    );
+}
+
+#[test]
+fn interval_fractions_of_six_to_nine_digits_display_scaled() {
+    use sqlicon_rs::types::datetime::{Interval, TemporalField, TemporalRange};
+    for (digits, text) in [(6u8, "5 04:03:02.123456"), (9, "5 04:03:02.123456789")] {
+        let range = TemporalRange {
+            first: TemporalField::Day,
+            last: TemporalField::Fraction,
+            fractional_digits: digits,
+        };
+        let iv = Interval::parse(text, range).expect("parse");
+        assert!(iv.to_string().ends_with(text), "{digits}: {iv}");
+    }
+}

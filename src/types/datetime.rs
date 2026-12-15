@@ -37,6 +37,39 @@ pub struct TemporalRange {
     pub fractional_digits: u8,
 }
 
+/// Most fractional-second digits a range may declare (nanoseconds), as in libsqli.
+const MAX_FRACTIONAL_DIGITS: u8 = 9;
+
+impl TemporalRange {
+    /// Checks the range as libsqli's `validate_range`: `first..=last` within YEAR..FRACTION,
+    /// 1..=9 fractional digits exactly when it ends in FRACTION, and for an INTERVAL no span
+    /// from YEAR/MONTH into DAY or below.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidArgument`] describing the first violated rule.
+    pub fn validate(&self, interval: bool) -> Result<()> {
+        let invalid = |why: &str| {
+            Err(Error::InvalidArgument(format!(
+                "Invalid temporal range {self:?}: {why}"
+            )))
+        };
+        if self.first == TemporalField::Unknown || self.first > self.last {
+            return invalid("fields out of order");
+        }
+        if interval && self.first <= TemporalField::Month && self.last > TemporalField::Month {
+            return invalid("an INTERVAL cannot span YEAR/MONTH and DAY/time");
+        }
+        let fraction = self.last == TemporalField::Fraction;
+        if fraction && !(1..=MAX_FRACTIONAL_DIGITS).contains(&self.fractional_digits) {
+            return invalid("FRACTION needs 1..=9 digits");
+        }
+        if !fraction && self.fractional_digits != 0 {
+            return invalid("fractional digits without FRACTION");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireRange {
     pub range: TemporalRange,
@@ -373,6 +406,7 @@ fn validate_temporal_fields(fields: &WireFields, range: &TemporalRange, interval
     if fields.is_null {
         return Ok(());
     }
+    range.validate(interval)?;
 
     let first = range.first as u8;
     let last = range.last as u8;
@@ -487,11 +521,9 @@ impl DateTime {
     pub fn parse(text: &str, range: TemporalRange) -> Result<Self> {
         let bytes = text.as_bytes();
         let mut pos: usize = 0;
+        range.validate(false)?;
         let first = range.first as u8;
         let last = range.last as u8;
-        if first == 0 || last == 0 || first > last || last > TemporalField::Fraction as u8 {
-            return Err(Error::InvalidArgument("Invalid temporal range".into()));
-        }
 
         let mut fields = [0u64; 8];
         let mut nanosecond: u32 = 0;
@@ -865,11 +897,9 @@ impl Interval {
             }
         }
 
+        range.validate(true)?;
         let first = range.first as u8;
         let last = range.last as u8;
-        if first == 0 || last == 0 || first > last || last > TemporalField::Fraction as u8 {
-            return Err(Error::InvalidArgument("Invalid interval range".into()));
-        }
 
         let mut fields = [0u64; 8];
         let mut nanosecond: u32 = 0;
@@ -1003,9 +1033,10 @@ impl std::fmt::Display for DateTime {
                 5 => write!(f, "{:02}", self.minute)?,
                 6 => write!(f, "{:02}", self.second)?,
                 7 => {
-                    let width = self.range.fractional_digits as usize;
-                    let factor = power10(9 - (self.range.fractional_digits as u32));
-                    let frac = self.nanosecond / factor;
+                    // `validate` caps the digits at 9; saturate for a hand-built range.
+                    let digits = self.range.fractional_digits.min(MAX_FRACTIONAL_DIGITS);
+                    let width = usize::from(digits);
+                    let frac = self.nanosecond / power10(u32::from(9 - digits));
                     write!(f, "{:0width$}", frac, width = width)?;
                 }
                 _ => {}
@@ -1071,16 +1102,9 @@ impl std::fmt::Display for Interval {
                 }
                 7 => {
                     // Fraction
-                    let width = self.range.fractional_digits as usize;
-                    let factor = match width {
-                        1 => 100_000_000,
-                        2 => 10_000_000,
-                        3 => 1_000_000,
-                        4 => 100_000,
-                        5 => 10_000,
-                        _ => 1,
-                    };
-                    let frac = self.nanosecond / factor;
+                    let digits = self.range.fractional_digits.min(MAX_FRACTIONAL_DIGITS);
+                    let width = usize::from(digits);
+                    let frac = self.nanosecond / power10(u32::from(9 - digits));
                     write!(f, "{:0width$}", frac, width = width)?;
                 }
                 _ => {}
