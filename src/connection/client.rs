@@ -161,6 +161,11 @@ impl Drop for AbandonOnDrop<'_> {
     }
 }
 
+/// `SQ_DONE` warning flag reported when opening an ANSI-compliant database (sqlca
+/// `sqlwarn2`). Observed on Informix 14.10: 0x0014 without logging, 0x0015 with logging,
+/// 0x0017 for an ANSI database.
+const DBOPEN_WARN_ANSI: u16 = 0x0002;
+
 /// Largest tuple accepted from the server (libsqli `SQLI_MAX_TUPLE_BYTES`).
 const MAX_TUPLE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest DESCRIBE column-name block accepted (libsqli `SQLI_DESCRIPTOR_MAX_BYTES`).
@@ -385,6 +390,9 @@ pub struct Connection {
     /// statement and rejects a later plain OPEN with -285, so they are always reopened
     /// scrollable.
     scroll_statements: HashSet<u16>,
+    /// The database opened at connect time is ANSI-compliant: a transaction is always open,
+    /// and a new one starts implicitly after every commit or rollback.
+    ansi_mode: bool,
 }
 
 /// Cursor holdability across transaction commit (`sqli_cursor_holdability`).
@@ -611,6 +619,7 @@ impl Connection {
                 lifecycle: Arc::new(AtomicU8::new(0)),
                 open_cursors: HashMap::new(),
                 scroll_statements: HashSet::new(),
+                ansi_mode: false,
             };
 
             // First turn for DBOPEN (reads DBOPEN_FLAGS, COMMAND, DONE, COST, etc. up to EOT).
@@ -619,12 +628,20 @@ impl Connection {
                 completion: TurnCompletion::AwaitDone,
                 ..TurnResult::default()
             };
-            conn.dispatch_turn(dbopen_turn).await?;
+            let opened = conn.dispatch_turn(dbopen_turn).await?;
+            if opened.warnings & DBOPEN_WARN_ANSI != 0 {
+                conn.ansi_mode = true;
+                conn.in_transaction = true;
+            }
 
             // Drain any pending data from second turn if available
             conn.drain_pending_turns().await?;
 
-            conn.state = ConnectionState::Ready;
+            conn.state = if conn.ansi_mode {
+                ConnectionState::InTransaction
+            } else {
+                ConnectionState::Ready
+            };
             info!("Informix connection successfully established");
             return Ok(conn);
         }
@@ -647,6 +664,7 @@ impl Connection {
             lifecycle: Arc::new(AtomicU8::new(0)),
             open_cursors: HashMap::new(),
             scroll_statements: HashSet::new(),
+            ansi_mode: false,
         })
     }
 
@@ -709,16 +727,7 @@ impl Connection {
                 self.in_transaction = true;
                 self.state = ConnectionState::InTransaction;
             }
-            STMT_COMMIT_WORK => {
-                self.in_transaction = false;
-                self.state = ConnectionState::Ready;
-                self.forget_cursors_closed_by(STMT_COMMIT_WORK);
-            }
-            STMT_ROLLBACK_WORK => {
-                self.in_transaction = false;
-                self.state = ConnectionState::Ready;
-                self.forget_cursors_closed_by(STMT_ROLLBACK_WORK);
-            }
+            STMT_COMMIT_WORK | STMT_ROLLBACK_WORK => self.end_transaction(statement_type),
             _ => {}
         }
     }
@@ -2411,6 +2420,19 @@ impl Connection {
         }
     }
 
+    /// Records the end of a transaction by COMMIT (`STMT_COMMIT_WORK`) or ROLLBACK. In an
+    /// ANSI-compliant database the next transaction starts implicitly, so the connection
+    /// stays in a transaction.
+    fn end_transaction(&mut self, statement_type: u16) {
+        self.in_transaction = self.ansi_mode;
+        self.state = if self.ansi_mode {
+            ConnectionState::InTransaction
+        } else {
+            ConnectionState::Ready
+        };
+        self.forget_cursors_closed_by(statement_type);
+    }
+
     /// Drops the bookkeeping of cursors the server closed by itself: a commit closes cursors
     /// not opened `WITH HOLD`, a rollback closes all of them.
     fn forget_cursors_closed_by(&mut self, statement_type: u16) {
@@ -2637,9 +2659,17 @@ impl Connection {
         self.send_stmt_control(stmt_id, Opcode::Release).await
     }
 
-    /// Whether the connection currently has an active transaction.
+    /// Whether the connection currently has an active transaction. Always `true` for an
+    /// ANSI-compliant database, where a transaction is always open.
     pub fn in_transaction(&self) -> bool {
         self.in_transaction
+    }
+
+    /// Whether the database opened at connect time is ANSI-compliant, as reported by the
+    /// server when the database was opened. A database selected later with a `DATABASE`
+    /// statement is not tracked.
+    pub fn is_ansi_database(&self) -> bool {
+        self.ansi_mode
     }
 
     /// Returns `true` between a successful [`batch_begin`](Self::batch_begin) and
@@ -2668,10 +2698,17 @@ impl Connection {
     /// [`Transaction::commit`] or [`Transaction::rollback`] -- a `#[must_use]`-enforced
     /// alternative to calling [`begin`](Self::begin)/[`commit`](Self::commit)/
     /// [`rollback`](Self::rollback) directly. See [`Transaction`]'s docs for why dropping it
-    /// unfinished only logs a warning rather than rolling back automatically.
+    /// unfinished only logs a warning rather than rolling back automatically. In an
+    /// ANSI-compliant database the scope is the transaction that is already open.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] if a transaction is already in progress (outside ANSI
+    /// mode) and any error from `BEGIN WORK`.
     pub async fn transaction(&mut self) -> Result<crate::connection::Transaction<'_>> {
         self.ensure_not_discarded()?;
-        self.begin().await?;
+        if !self.ansi_mode {
+            self.begin().await?;
+        }
         Ok(crate::connection::Transaction::new(self))
     }
 
@@ -2716,9 +2753,7 @@ impl Connection {
         self.stream.flush().await?;
 
         let _ = self.dispatch_turn(TurnResult::default()).await?;
-        self.in_transaction = false;
-        self.state = ConnectionState::Ready;
-        self.forget_cursors_closed_by(STMT_COMMIT_WORK);
+        self.end_transaction(STMT_COMMIT_WORK);
         Ok(())
     }
 
@@ -2741,9 +2776,7 @@ impl Connection {
         self.stream.flush().await?;
 
         let _ = self.dispatch_turn(TurnResult::default()).await?;
-        self.in_transaction = false;
-        self.state = ConnectionState::Ready;
-        self.forget_cursors_closed_by(STMT_ROLLBACK_WORK);
+        self.end_transaction(STMT_ROLLBACK_WORK);
         Ok(())
     }
 
@@ -3993,6 +4026,7 @@ pub(crate) mod protocol_hardening_tests {
             lifecycle: Arc::new(AtomicU8::new(0)),
             open_cursors: HashMap::new(),
             scroll_statements: HashSet::new(),
+            ansi_mode: false,
         }
     }
 
