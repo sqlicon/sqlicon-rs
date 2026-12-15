@@ -172,20 +172,30 @@ impl<'a> ScrollCursor<'a> {
         let stmt_id = self.stmt_id;
         let columns = self.columns.clone();
         let conn = self.borrow_conn()?;
+        let Ok(wire_row) = i32::try_from(n) else {
+            return Ok(false); // beyond the protocol's row numbers
+        };
         let turn = conn
-            .sfetch_turn(stmt_id, &columns, SFETCH_ABSOLUTE, n as i32)
+            .sfetch_turn(stmt_id, &columns, SFETCH_ABSOLUTE, wire_row)
             .await?;
         Ok(!turn.rows.is_empty())
     }
 
     /// Moves to the 1-based absolute row `row_1based`. Returns `Ok(None)` if `row_1based`
-    /// is out of range (including `<= 0`), leaving the cursor positioned after the last row.
+    /// is out of range: `<= 0` leaves the cursor before the first row, a row past the end
+    /// (including one beyond `i32::MAX`, the protocol's limit) after the last row.
+    ///
+    /// # Errors
+    /// Returns any I/O, protocol, or server error from the fetch.
     pub async fn absolute(&mut self, row_1based: i64) -> Result<Option<Row>> {
         if row_1based <= 0 {
             self.position = 0;
             self.at_after_last = false;
             return Ok(None);
         }
+        let Ok(wire_row) = i32::try_from(row_1based) else {
+            return Ok(self.move_after_last());
+        };
         if self.rows_start > 0
             && row_1based >= self.rows_start
             && row_1based < self.rows_start + self.rows.len() as i64
@@ -198,17 +208,40 @@ impl<'a> ScrollCursor<'a> {
         let columns = self.columns.clone();
         let conn = self.borrow_conn()?;
         let turn = conn
-            .sfetch_turn(stmt_id, &columns, SFETCH_ABSOLUTE, row_1based as i32)
+            .sfetch_turn(stmt_id, &columns, SFETCH_ABSOLUTE, wire_row)
             .await?;
         self.apply_absolute_refetch(turn, row_1based)
     }
 
-    /// Moves `offset` rows from the current position (negative moves backward).
+    /// Moves `offset` rows from the current position (negative moves backward), as
+    /// libsqli's `sqli_result_relative`: from before the first row a positive offset counts
+    /// from row 0; from after the last row it returns `Ok(None)`. Moving before row 1 leaves
+    /// the cursor before the first row, moving past the end after the last row.
+    ///
+    /// # Errors
+    /// Returns any I/O, protocol, or server error from the fetch.
     pub async fn relative(&mut self, offset: i64) -> Result<Option<Row>> {
-        if self.position <= 0 {
+        let base = if self.position > 0 {
+            self.position
+        } else if !self.at_after_last && offset > 0 {
+            0
+        } else {
             return Ok(None);
+        };
+        match base.checked_add(offset) {
+            Some(target) => self.absolute(target).await,
+            None if offset > 0 => Ok(self.move_after_last()),
+            None => self.absolute(0).await,
         }
-        self.absolute(self.position + offset).await
+    }
+
+    /// Positions the cursor after the last row without a round trip.
+    fn move_after_last(&mut self) -> Option<Row> {
+        self.rows.clear();
+        self.rows_start = 0;
+        self.position = 0;
+        self.at_after_last = true;
+        None
     }
 
     /// Moves one row backward.

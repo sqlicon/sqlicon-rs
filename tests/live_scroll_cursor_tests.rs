@@ -76,5 +76,43 @@ async fn test_live_scroll_cursor_navigation() {
     assert_eq!(row.get_display_value(0).unwrap(), "5");
 
     cur.close().await.expect("close scroll cursor");
+
+    // Out-of-range moves stay in range of the protocol and never panic.
+    let mut cur = conn
+        .query_scrollable(&format!("SELECT id FROM {tbl} ORDER BY id"))
+        .await
+        .expect("reopen scrollable cursor");
+    // From before the first row a positive offset counts from row 0 (libsqli).
+    let row = cur.relative(2).await.expect("relative(2)").expect("row 2");
+    assert_eq!(row.get_display_value(0).unwrap(), "2");
+    // Beyond i32::MAX: must not wrap to row 1 on the wire.
+    let wrapped = cur
+        .absolute((1i64 << 32) + 1)
+        .await
+        .expect("absolute(2^32+1)");
+    assert!(wrapped.is_none(), "absolute(2^32+1) returned {wrapped:?}");
+    assert_eq!(cur.position(), None);
+    cur.first().await.expect("first").expect("row 1");
+    assert!(
+        cur.relative(i64::MAX)
+            .await
+            .expect("relative(MAX)")
+            .is_none()
+    );
+    cur.first().await.expect("first").expect("row 1");
+    assert!(
+        cur.relative(i64::MIN)
+            .await
+            .expect("relative(MIN)")
+            .is_none()
+    );
+    let row = cur
+        .next()
+        .await
+        .expect("next from before-first")
+        .expect("row 1");
+    assert_eq!(row.get_display_value(0).unwrap(), "1");
+    cur.close().await.expect("close scroll cursor");
+
     let _ = conn.execute(&format!("DROP TABLE {tbl}")).await;
 }
