@@ -114,7 +114,7 @@ async fn pam_handshake(stream: &mut SqliStream, password: &str) -> Result<()> {
             stream.read_exact(&mut ch_hdr).await?;
             let style = u16::from_be_bytes([ch_hdr[0], ch_hdr[1]]);
             let chal_len = u16::from_be_bytes([ch_hdr[4], ch_hdr[5]]) as usize;
-            let to_drain = chal_len + if chal_len % 2 != 0 { 1 } else { 0 };
+            let to_drain = chal_len + usize::from(!chal_len.is_multiple_of(2));
             stream.drain(to_drain).await?;
 
             if style == 3 || style == 4 {
@@ -322,6 +322,29 @@ impl TurnResult {
 }
 
 /// Decodes the 10-byte Informix INT8 wire format used by SQ_INSERTDONE's
+/// The 16-bit descriptor field of `SQ_LODATA` for a smart-LOB descriptor.
+///
+/// # Errors
+/// Returns [`Error::InvalidArgument`] if `lofd` is negative or above 65535: such a value
+/// cannot name an open descriptor, and truncating it would address another one.
+fn lofd_wire(lofd: i32) -> Result<u16> {
+    u16::try_from(lofd)
+        .map_err(|_| Error::InvalidArgument(format!("invalid smart-LOB descriptor {lofd}")))
+}
+
+/// The 32-bit request length of `SQ_LODATA`, capped at `i32::MAX` like libsqli.
+fn lodata_request_len(len: usize) -> i32 {
+    i32::try_from(len).unwrap_or(i32::MAX)
+}
+
+/// Converts the length of a payload this client builds to its 32-bit wire prefix.
+///
+/// # Errors
+/// Returns [`Error::OutOfRange`] if `len` does not fit in 32 bits.
+fn wire_len_u32(len: usize, what: &str) -> Result<u32> {
+    u32::try_from(len).map_err(|_| Error::OutOfRange(format!("{what} exceeds 4 GiB")))
+}
+
 /// SERIAL8 payload: `[sign: i16 BE][lo32: u32 BE][hi32: u32 BE]`. Mirrors
 /// libsqli's `sqli_decode_ifx_int8` (sqli_dispatch.c). Returns `None` when
 /// `sign == 0`, matching the C function's `is_null` output for that case.
@@ -330,19 +353,15 @@ fn decode_ifx_int8_serial(buf: &[u8; 10]) -> Option<i64> {
     if sign == 0 {
         return None;
     }
-    let lo = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]) as u64;
-    let hi = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]) as u64;
+    let lo = u64::from(u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]));
+    let hi = u64::from(u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]));
     let mag = (hi << 32) | lo;
-    Some(if sign < 0 {
-        if mag >= (i64::MAX as u64 + 1) {
-            i64::MIN
-        } else {
-            -(mag as i64)
-        }
-    } else if mag > i64::MAX as u64 {
-        i64::MAX
-    } else {
-        mag as i64
+    // A magnitude beyond i64 clamps to i64::MIN / i64::MAX, as in libsqli.
+    Some(match i64::try_from(mag) {
+        Ok(v) if sign < 0 => -v,
+        Ok(v) => v,
+        Err(_) if sign < 0 => i64::MIN,
+        Err(_) => i64::MAX,
     })
 }
 
@@ -457,6 +476,7 @@ impl Connection {
     /// 2. Validates server acceptance (`SL_TYPE_CONACC`).
     /// 3. Negotiates protocols and server capabilities via `SQ_PROTOCOLS`.
     /// 4. Opens the target database (`SQ_DBOPEN`) and authenticates credentials.
+    ///
     /// Establishes an asynchronous connection parsing parameters from an Informix URI.
     pub async fn connect_uri(uri: &str) -> Result<Self> {
         let params = ConnectParams::from_uri(uri)?;
@@ -607,7 +627,7 @@ impl Connection {
         caps = merge_protocol_capabilities(caps, ServerCapabilities::parse_protocols(&proto_bytes));
 
         // Drain padding if length was odd
-        if proto_len % 2 != 0 {
+        if !proto_len.is_multiple_of(2) {
             stream.drain(1).await?;
         }
 
@@ -907,7 +927,7 @@ impl Connection {
             return Ok(String::new());
         }
         let bytes = self.stream.read_bytes(len).await?;
-        if len % 2 != 0 {
+        if !len.is_multiple_of(2) {
             self.stream.drain(1).await?;
         }
         Ok(self.server_text(&bytes))
@@ -955,7 +975,7 @@ impl Connection {
                 break;
             }
             let data_len = self.stream.read_u16().await? as usize;
-            let pad = if data_len % 2 != 0 { 1 } else { 0 };
+            let pad = usize::from(!data_len.is_multiple_of(2));
             self.stream.drain(data_len + pad).await?;
         }
         Ok(())
@@ -975,8 +995,8 @@ impl Connection {
     /// `SQ_EOT` that normally closes an error turn if it arrives within
     /// [`SQ_ERR_EOT_WAIT_MS`]. Returns the error and whether that `SQ_EOT` was consumed.
     async fn read_sq_err_and_eot(&mut self) -> Result<(Error, bool)> {
-        let sqlcode = self.stream.read_u16().await? as i16;
-        let isamcode = self.stream.read_u16().await? as i16;
+        let sqlcode = self.stream.read_u16().await?.cast_signed();
+        let isamcode = self.stream.read_u16().await?.cast_signed();
         let remove64k = self.capabilities.remove_64k_limit;
         let (sqlstate, message) = if sqlcode == -619 {
             self.stream.drain(if remove64k { 6 } else { 4 }).await?;
@@ -1017,8 +1037,8 @@ impl Connection {
         }
 
         let err = Error::Server {
-            sqlcode: sqlcode as i32,
-            isamcode: isamcode as i32,
+            sqlcode: i32::from(sqlcode),
+            isamcode: i32::from(isamcode),
             sqlstate,
             message,
         };
@@ -1039,7 +1059,7 @@ impl Connection {
         req.put_u16(stmt_id);
         req.put_u16(Opcode::Fetchblob as u16);
         req.put_slice(locator);
-        if locator.len() % 2 != 0 {
+        if !locator.len().is_multiple_of(2) {
             req.put_u8(0);
         }
         req.put_u16(Opcode::Eot as u16);
@@ -1058,18 +1078,16 @@ impl Connection {
                     let chunk_len = self.stream.read_u16().await? as usize;
                     let chunk = self.stream.read_bytes(chunk_len).await?;
                     accum.extend_from_slice(&chunk);
-                    if chunk_len % 2 != 0 {
+                    if !chunk_len.is_multiple_of(2) {
                         self.stream.drain(1).await?;
                     }
                 }
                 97 => {
                     // SQ_LODATA: op_type(2, ignored) + file_size(4, BE i32) + chunked data
                     let _op_type = self.stream.read_u16().await?;
-                    let file_size = self.stream.read_u32().await? as i32;
-                    if file_size < 0 {
-                        return Err(Error::Protocol("SQ_LODATA negative file size".into()));
-                    }
-                    let mut remaining = file_size as usize;
+                    let file_size = self.stream.read_u32().await?.cast_signed();
+                    let mut remaining = usize::try_from(file_size)
+                        .map_err(|_| Error::Protocol("SQ_LODATA negative file size".into()))?;
                     while remaining > 0 {
                         let chunk_len = self.stream.read_u16().await? as usize;
                         if chunk_len > remaining {
@@ -1077,7 +1095,7 @@ impl Connection {
                         }
                         let chunk = self.stream.read_bytes(chunk_len).await?;
                         accum.extend_from_slice(&chunk);
-                        if chunk_len % 2 != 0 {
+                        if !chunk_len.is_multiple_of(2) {
                             self.stream.drain(1).await?;
                         }
                         remaining -= chunk_len;
@@ -1213,18 +1231,18 @@ impl Connection {
         for (field_idx, tuple_offset, type_raw, encoded_len, extended_type, type_owner, type_name) in
             fields_meta
         {
-            let col_name = if name_offset < names_buf.len() {
-                let start = name_offset;
+            let rest = names_buf.get(name_offset..).unwrap_or_default();
+            let col_name = if !rest.is_empty() {
                 // Every name is NUL-terminated; libsqli rejects a table without the NUL.
-                let end = names_buf[start..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| start + p)
+                let name = rest
+                    .split(|&b| b == 0)
+                    .next()
+                    .filter(|name| name.len() < rest.len())
                     .ok_or_else(|| {
                         Error::Protocol("DESCRIBE column name is not NUL-terminated".into())
                     })?;
-                let n = self.server_text(&names_buf[start..end]);
-                name_offset = (end + 1).min(names_buf.len());
+                let n = self.server_text(name);
+                name_offset += name.len() + 1;
                 n
             } else {
                 format!("col_{field_idx}")
@@ -1442,48 +1460,45 @@ impl Connection {
                     } else {
                         let mut b4 = [0u8; 4];
                         self.stream.read_exact(&mut b4).await?;
-                        turn.rows_affected = i32::from_be_bytes(b4) as i64;
+                        turn.rows_affected = i64::from(i32::from_be_bytes(b4));
                         self.stream.read_exact(&mut b4).await?;
-                        turn.row_id = i32::from_be_bytes(b4) as i64;
+                        turn.row_id = i64::from(i32::from_be_bytes(b4));
                     }
                     let errd1 = self.stream.read_u32().await?;
                     if errd1 != 0 && turn.rows_affected > 0 {
-                        turn.generated_serial = Some(errd1 as i32 as i64);
+                        turn.generated_serial = Some(i64::from(errd1.cast_signed()));
                     }
 
                     // Adaptive tail peek for errd2, errd3
-                    if let Some(next) = self.stream.peek_u16(10).await? {
-                        if !is_likely_opcode(next) && next != 0 {
-                            let _errd2 = self.stream.read_u32().await?;
-                            let _errd3 = self.stream.read_u32().await?;
-                        }
+                    if let Some(next) = self.stream.peek_u16(10).await?
+                        && !is_likely_opcode(next)
+                        && next != 0
+                    {
+                        let _errd2 = self.stream.read_u32().await?;
+                        let _errd3 = self.stream.read_u32().await?;
                     }
 
                     // Drain trailing SQ_COST, SQ_INFO, SQ_DBOPEN_FLAGS, SQ_EOT if already buffered
-                    loop {
-                        if let Some(next) = self.stream.peek_u16(0).await? {
-                            match next {
-                                55 => {
-                                    self.stream.read_u16().await?;
-                                    turn.cost = Some(self.handle_cost().await?);
-                                }
-                                81 => {
-                                    self.stream.read_u16().await?;
-                                    self.drain_info().await?;
-                                }
-                                0 => {
-                                    self.stream.read_u16().await?;
-                                    let _ = self.stream.read_u16().await?;
-                                }
-                                12 => {
-                                    self.stream.read_u16().await?;
-                                    turn.saw_eot = true;
-                                    break;
-                                }
-                                _ => break,
+                    while let Some(next) = self.stream.peek_u16(0).await? {
+                        match next {
+                            55 => {
+                                self.stream.read_u16().await?;
+                                turn.cost = Some(self.handle_cost().await?);
                             }
-                        } else {
-                            break;
+                            81 => {
+                                self.stream.read_u16().await?;
+                                self.drain_info().await?;
+                            }
+                            0 => {
+                                self.stream.read_u16().await?;
+                                let _ = self.stream.read_u16().await?;
+                            }
+                            12 => {
+                                self.stream.read_u16().await?;
+                                turn.saw_eot = true;
+                                break;
+                            }
+                            _ => break,
                         }
                     }
 
@@ -1683,8 +1698,10 @@ impl Connection {
         self.stream.write_all(&pkt).await?;
         self.stream.flush().await?;
 
-        let mut initial_turn = TurnResult::default();
-        initial_turn.require_eot = true;
+        let initial_turn = TurnResult {
+            require_eot: true,
+            ..TurnResult::default()
+        };
         let turn = self.dispatch_turn(initial_turn).await?;
         if !turn.saw_describe || !turn.saw_eot {
             self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
@@ -1741,8 +1758,10 @@ impl Connection {
             return Err(err);
         }
 
-        let mut initial_turn = TurnResult::default();
-        initial_turn.require_eot = true;
+        let initial_turn = TurnResult {
+            require_eot: true,
+            ..TurnResult::default()
+        };
         let turn = match self.dispatch_turn(initial_turn).await {
             Ok(t) => t,
             Err(err) => {
@@ -1807,7 +1826,7 @@ impl Connection {
         open_pkt.put_u16(Opcode::Curname as u16);
         open_pkt.put_u16(cur_len);
         open_pkt.put_slice(curname);
-        if curname.len() % 2 != 0 {
+        if !curname.len().is_multiple_of(2) {
             open_pkt.put_u8(0);
         }
         open_pkt.put_u16(Opcode::Open as u16);
@@ -1822,8 +1841,10 @@ impl Connection {
             return Err(err);
         }
 
-        let mut initial_turn = TurnResult::default();
-        initial_turn.require_eot = true;
+        let initial_turn = TurnResult {
+            require_eot: true,
+            ..TurnResult::default()
+        };
         let turn = match self.dispatch_turn(initial_turn).await {
             Ok(t) => t,
             Err(err) => {
@@ -1870,7 +1891,7 @@ impl Connection {
         pkt.put_u16(size_u16);
         pkt.put_u16(count_u16);
         pkt.put_slice(payload);
-        if payload.len() % 2 != 0 {
+        if !payload.len().is_multiple_of(2) {
             pkt.put_u8(0);
         }
         pkt.put_u16(Opcode::Eot as u16);
@@ -1884,9 +1905,11 @@ impl Connection {
             return Err(err);
         }
 
-        let mut initial_turn = TurnResult::default();
-        initial_turn.require_eot = true;
-        initial_turn.capture_put_error = true;
+        let initial_turn = TurnResult {
+            require_eot: true,
+            capture_put_error: true,
+            ..TurnResult::default()
+        };
         let turn = match self.dispatch_turn(initial_turn).await {
             Ok(t) => t,
             Err(err) => {
@@ -2097,22 +2120,26 @@ impl Connection {
 
         let mut hdr = BytesMut::with_capacity(4);
         hdr.put_u16(Opcode::Bbind as u16);
-        hdr.put_u16(streaming.len() as u16);
+        let streaming_count = u16::try_from(streaming.len())
+            .map_err(|_| Error::OutOfRange("too many streamed LOB parameters".into()))?;
+        hdr.put_u16(streaming_count);
         self.stream.write_all(&hdr).await?;
 
         for (_, p, server_type) in streaming {
             let data = p.lob_stream_bytes(Some(&self.params.db_locale), server_type)?;
             let mut remaining = data.as_slice();
             while !remaining.is_empty() {
-                let chunk_len = remaining.len().min(1024);
-                let (chunk, rest) = remaining.split_at(chunk_len);
+                let (chunk, rest) = remaining.split_at(remaining.len().min(1024));
                 remaining = rest;
+                let chunk_len = chunk.len();
+                let wire_len = u16::try_from(chunk_len)
+                    .map_err(|_| Error::OutOfRange("BLOB chunk exceeds 64 KiB".into()))?;
 
                 let mut ch = BytesMut::with_capacity(4 + chunk_len + 1);
                 ch.put_u16(Opcode::Blob as u16);
-                ch.put_u16(chunk_len as u16);
+                ch.put_u16(wire_len);
                 ch.put_slice(chunk);
-                if chunk_len % 2 != 0 {
+                if !chunk_len.is_multiple_of(2) {
                     ch.put_u8(0);
                 }
                 self.stream.write_all(&ch).await?;
@@ -2244,9 +2271,11 @@ impl Connection {
 
             self.send_forward_fetch(stmt_id, prev_count).await?;
 
-            let mut turn = TurnResult::default();
-            turn.columns = columns.clone();
-            turn.completion = TurnCompletion::AwaitDoneOrRows;
+            let mut turn = TurnResult {
+                columns: columns.clone(),
+                completion: TurnCompletion::AwaitDoneOrRows,
+                ..TurnResult::default()
+            };
             turn = self.dispatch_turn(turn).await?;
 
             all_rows.extend(turn.rows);
@@ -2311,9 +2340,11 @@ impl Connection {
             self.stream.write_all(&fetch_pkt).await?;
             self.stream.flush().await?;
 
-            let mut turn = TurnResult::default();
-            turn.columns = columns.clone();
-            turn.completion = TurnCompletion::AwaitDoneOrRows;
+            let mut turn = TurnResult {
+                columns: columns.clone(),
+                completion: TurnCompletion::AwaitDoneOrRows,
+                ..TurnResult::default()
+            };
             turn = self.dispatch_turn(turn).await?;
 
             all_rows.extend(turn.rows);
@@ -2401,9 +2432,11 @@ impl Connection {
     ) -> Result<TurnResult> {
         self.send_forward_fetch(stmt_id, fetched).await?;
 
-        let mut turn = TurnResult::default();
-        turn.columns = columns.to_vec();
-        turn.completion = TurnCompletion::AwaitDoneOrRows;
+        let turn = TurnResult {
+            columns: columns.to_vec(),
+            completion: TurnCompletion::AwaitDoneOrRows,
+            ..TurnResult::default()
+        };
         let mut turn = self.dispatch_turn(turn).await?;
 
         // Legacy BYTE/TEXT tuple data carries only the 56-byte locator descriptor. The cursor
@@ -2473,8 +2506,10 @@ impl Connection {
         self.stream.write_all(&pkt).await?;
         self.stream.flush().await?;
 
-        let mut turn = TurnResult::default();
-        turn.columns = columns.to_vec();
+        let turn = TurnResult {
+            columns: columns.to_vec(),
+            ..TurnResult::default()
+        };
         let mut turn = self.dispatch_turn(turn).await?;
 
         self.materialize_lob_columns(stmt_id, &mut turn.rows).await?;
@@ -2522,7 +2557,7 @@ impl Connection {
         pkt.put_u16(Opcode::Curname as u16);
         pkt.put_u16(cur_len);
         pkt.put_slice(curname);
-        if curname.len() % 2 != 0 {
+        if !curname.len().is_multiple_of(2) {
             pkt.put_u8(0);
         }
         if scrollable {
@@ -3280,7 +3315,7 @@ impl Connection {
 
         if !operation.register(self.lifecycle.clone(), raw_handle)? {
             // A cancellation was already requested before registration: no SQL was sent.
-            return Ok(operation.snapshot()?);
+            return operation.snapshot();
         }
 
         // Until finish() runs, dropping this future (e.g. a timeout around the call) must not
@@ -3403,7 +3438,7 @@ impl Connection {
         let mut req = BytesMut::with_capacity(64 + IFX_LO_SPEC_SIZE + SBLOB_LOCATOR_MAX);
         req.put_u16(Opcode::Exfproutine as u16);
         let dblen = dbname.len().min(127);
-        req.put_u16(dblen as u16);
+        req.put_u16(u16::try_from(dblen).unwrap_or(127));
         req.put_slice(dbname.as_bytes());
         if (2 + dblen) & 1 != 0 {
             req.put_u8(0);
@@ -3425,7 +3460,7 @@ impl Connection {
         }
         req.put_u16(0); // not null
         req.put_u16(0); // encoded length
-        req.put_u32(IFX_LO_SPEC_SIZE as u32);
+        req.put_u32(wire_len_u32(IFX_LO_SPEC_SIZE, "ifx_lo_spec")?);
         req.put_slice(&spec);
 
         // Param 2: open mode (integer).
@@ -3441,7 +3476,7 @@ impl Connection {
         req.put_slice(b"blob");
         req.put_u16(0); // not null
         req.put_u16(0); // encoded length
-        req.put_u32(SBLOB_LOCATOR_MAX as u32);
+        req.put_u32(wire_len_u32(SBLOB_LOCATOR_MAX, "sblob locator")?);
         req.put_slice(&[0u8; SBLOB_LOCATOR_MAX]);
 
         req.put_u16(Opcode::Eot as u16);
@@ -3490,7 +3525,8 @@ impl Connection {
                 }
             }
 
-            let indicator = self.stream.read_bytes(4).await?;
+            let mut indicator = [0u8; 4];
+            self.stream.read_exact(&mut indicator).await?;
             let ind = i16::from_be_bytes([indicator[0], indicator[1]]);
             if ind == -1 {
                 continue;
@@ -3510,8 +3546,9 @@ impl Connection {
                     self.stream.drain(1).await?;
                 }
             } else if matches!(sqltype, 2 | 6) {
-                let int_buf = self.stream.read_bytes(4).await?;
-                let value = i32::from_be_bytes([int_buf[0], int_buf[1], int_buf[2], int_buf[3]]);
+                let mut int_buf = [0u8; 4];
+                self.stream.read_exact(&mut int_buf).await?;
+                let value = i32::from_be_bytes(int_buf);
                 if i == 1 {
                     created_lofd = value;
                 }
@@ -3557,7 +3594,7 @@ impl Connection {
         let mut req = BytesMut::with_capacity(64 + SIGNATURE.len());
         req.put_u16(Opcode::Getroutine as u16);
         req.put_u8(0); // flag
-        req.put_u32(SIGNATURE.len() as u32);
+        req.put_u32(wire_len_u32(SIGNATURE.len(), "routine signature")?);
         req.put_slice(SIGNATURE);
         if (4 + SIGNATURE.len()) & 1 != 0 {
             req.put_u8(0);
@@ -3593,7 +3630,7 @@ impl Connection {
             self.stream.drain(1).await?;
         }
 
-        let handle = self.stream.read_u32().await? as i32;
+        let handle = self.stream.read_u32().await?.cast_signed();
         self.drain_sblob_trailing().await?;
 
         if handle <= 0 {
@@ -3711,8 +3748,8 @@ impl Connection {
             return Ok(Vec::new());
         }
 
-        let lofd_u16 = lofd as u16;
-        let req_len = (max_bytes.min(0x7FFF_FFFF)) as i32;
+        let lofd_u16 = lofd_wire(lofd)?;
+        let req_len = lodata_request_len(max_bytes);
 
         let mut req = BytesMut::with_capacity(14);
         req.put_u16(Opcode::Lodata as u16);
@@ -3774,7 +3811,7 @@ impl Connection {
                 self.stream.drain(discard).await?;
             }
 
-            if chlen % 2 != 0 {
+            if !chlen.is_multiple_of(2) {
                 self.stream.drain(1).await?;
             }
 
@@ -3815,15 +3852,11 @@ impl Connection {
             return Ok(Vec::new());
         }
 
-        let lofd_u16 = lofd as u16;
-        let req_len = (max_bytes.min(0x7FFF_FFFF)) as i32;
+        let lofd_u16 = lofd_wire(lofd)?;
+        let req_len = lodata_request_len(max_bytes);
 
         let sign: u16 = if offset < 0 { u16::MAX } else { 1 };
-        let mag: u64 = if offset < 0 {
-            (-(offset + 1)) as u64 + 1
-        } else {
-            offset as u64
-        };
+        let mag: u64 = offset.unsigned_abs();
         let low32 = (mag & 0xFFFF_FFFF) as u32;
         let high32 = (mag >> 32) as u32;
 
@@ -3887,7 +3920,7 @@ impl Connection {
                 self.stream.drain(discard).await?;
             }
 
-            if chlen % 2 != 0 {
+            if !chlen.is_multiple_of(2) {
                 self.stream.drain(1).await?;
             }
 
@@ -3909,8 +3942,8 @@ impl Connection {
             return Ok(0);
         }
 
-        let lofd_u16 = lofd as u16;
-        let req_len = data.len().min(0x7FFF_FFFF) as i32;
+        let lofd_u16 = lofd_wire(lofd)?;
+        let req_len = lodata_request_len(data.len());
 
         let mut req = BytesMut::with_capacity(12);
         req.put_u16(Opcode::Lodata as u16);
@@ -3922,18 +3955,16 @@ impl Connection {
         self.stream.write_all(&req).await?;
 
         // Stream chunks of at most 32000 bytes
-        let mut rem = data;
-        while !rem.is_empty() {
-            let chunk_size = rem.len().min(32000);
-            let mut ch_hdr = [0u8; 2];
-            ch_hdr[0] = (chunk_size >> 8) as u8;
-            ch_hdr[1] = (chunk_size & 0xFF) as u8;
+        for chunk in data.chunks(32000) {
+            let chunk_size = chunk.len();
+            let ch_hdr = u16::try_from(chunk_size)
+                .map_err(|_| Error::OutOfRange("LODATA chunk exceeds 64 KiB".into()))?
+                .to_be_bytes();
             self.stream.write_all(&ch_hdr).await?;
-            self.stream.write_all(&rem[..chunk_size]).await?;
-            if chunk_size % 2 != 0 {
+            self.stream.write_all(chunk).await?;
+            if !chunk_size.is_multiple_of(2) {
                 self.stream.write_all(&[0u8]).await?;
             }
-            rem = &rem[chunk_size..];
         }
 
         // Send SQ_EOT
@@ -4224,7 +4255,8 @@ mod generated_serial_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 pub(crate) mod protocol_hardening_tests {
     use super::*;
     use crate::connection::cancel::{CancelDisposition, LC_PINNED};
@@ -4236,8 +4268,10 @@ pub(crate) mod protocol_hardening_tests {
         params: ConnectParams,
         remove_64k_limit: bool,
     ) -> Connection {
-        let mut capabilities = ServerCapabilities::default();
-        capabilities.remove_64k_limit = remove_64k_limit;
+        let capabilities = ServerCapabilities {
+            remove_64k_limit,
+            ..ServerCapabilities::default()
+        };
         Connection {
             stream: SqliStream::from_unix_stream(client_stream),
             params,
@@ -4323,8 +4357,10 @@ pub(crate) mod protocol_hardening_tests {
         server_io.write_all(&wire).await.unwrap();
         server_io.flush().await.unwrap();
 
-        let mut turn = TurnResult::default();
-        turn.require_eot = true;
+        let turn = TurnResult {
+            require_eot: true,
+            ..TurnResult::default()
+        };
         let turn = conn.dispatch_turn(turn).await.unwrap();
         assert!(turn.saw_eot);
         assert_eq!(
@@ -4507,8 +4543,10 @@ pub(crate) mod protocol_hardening_tests {
     fn negotiated_protocol_bits_are_all_kept() {
         // SQ_PROTOCOLS reply of the Informix 14.10 test servers.
         let reply = b"\xbd\xbe\x9f\xfe\x7f\xbf\xff\xef\xf9";
-        let mut conacc = ServerCapabilities::default();
-        conacc.cap_1 = 316;
+        let conacc = ServerCapabilities {
+            cap_1: 316,
+            ..ServerCapabilities::default()
+        };
         let caps = merge_protocol_capabilities(conacc, ServerCapabilities::parse_protocols(reply));
         assert_eq!(caps.cap_1, 316, "CONACC word must survive");
         assert!(caps.named_parameters, "named parameters negotiated");
@@ -4700,7 +4738,7 @@ pub(crate) mod protocol_hardening_tests {
         wire.put_u32(0); // cost
         wire.put_u16(4); // tuple size
         wire.put_u16(1); // fields
-        wire.put_u32(names.len() as u32);
+        wire.put_u32(u32::try_from(names.len()).unwrap());
         wire.put_u32(0); // field index
         wire.put_u32(0); // tuple offset
         wire.put_u16(2); // INT
@@ -4715,7 +4753,7 @@ pub(crate) mod protocol_hardening_tests {
         wire.put_u32(0); // source type
         wire.put_u32(4); // length
         wire.put_slice(names);
-        if names.len() % 2 != 0 {
+        if !names.len().is_multiple_of(2) {
             wire.put_u8(0);
         }
         wire
@@ -5120,6 +5158,31 @@ pub(crate) mod protocol_hardening_tests {
         let mut sent = Vec::new();
         server_io.read_to_end(&mut sent).await.unwrap();
         assert!(sent.is_empty(), "sent {sent:?}");
+    }
+
+    /// A descriptor outside the 16-bit `SQ_LODATA` field used to be truncated onto another
+    /// descriptor; it is now refused before anything is sent.
+    #[tokio::test]
+    async fn sblob_io_refuses_descriptors_outside_the_wire_field() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        for lofd in [-1, 65536] {
+            let read = conn.sblob_read(lofd, 10).await;
+            assert!(matches!(read, Err(Error::InvalidArgument(_))), "{read:?}");
+            let write = conn.sblob_write(lofd, b"x").await;
+            assert!(matches!(write, Err(Error::InvalidArgument(_))), "{write:?}");
+            let seek = conn
+                .sblob_read_seek_whence(lofd, 0, SblobSeekWhence::Set, 10)
+                .await;
+            assert!(matches!(seek, Err(Error::InvalidArgument(_))), "{seek:?}");
+        }
+        drop(conn);
+        let mut sent = Vec::new();
+        server_io.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.is_empty(), "sent {sent:?}");
+        assert_eq!(lofd_wire(65535).unwrap(), 65535);
+        assert_eq!(lodata_request_len(usize::MAX), i32::MAX);
     }
 
     #[test]
