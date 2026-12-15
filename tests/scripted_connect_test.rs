@@ -147,46 +147,50 @@ async fn oversized_credentials_are_rejected_before_connecting() {
 }
 
 /// libsqli's PAM test: an informational challenge, then a password challenge answered with
-/// the 255-byte password, then SQ_EXIT. The password response is checked byte for byte.
-///
-/// The bytes differ from libsqli's: this port counts and sends a NUL after the password and
-/// closes the group with SQ_EOT; libsqli sends the bare password and no SQ_EOT. Informix
-/// 14.10 accepts both (verified against the live PAM port).
+/// the whole password, then SQ_EXIT. The password response is checked byte for byte against
+/// the Informix client's `_sqpamverify`: SQ_RESPONSE, the password length (no NUL counted
+/// or sent), the password, a pad byte for an odd length, SQ_EOT.
 #[tokio::test]
 async fn pam_dialog_sends_the_whole_password_and_reports_exit() {
-    let server = ScriptedServer::bind().await;
-    let password = "p".repeat(255);
-    let params = server.params().credentials("test", &password);
-    let script = async {
-        let mut peer = server.accept().await;
-        peer.read_sl_packet().await;
-        peer.send(&support::sl_packet(
-            SL_CONACC,
-            &support::hex(support::CAPTURED_CONACC),
-        ))
-        .await;
-        peer.read_group().await; // SQ_PROTOCOLS
-        let pam = Protocols {
-            pam: true,
-            ..Protocols::default()
+    for len in [255, 254] {
+        let server = ScriptedServer::bind().await;
+        let password = "p".repeat(len);
+        let params = server.params().credentials("test", &password);
+        let script = async {
+            let mut peer = server.accept().await;
+            peer.read_sl_packet().await;
+            peer.send(&support::sl_packet(
+                SL_CONACC,
+                &support::hex(support::CAPTURED_CONACC),
+            ))
+            .await;
+            peer.read_group().await; // SQ_PROTOCOLS
+            let pam = Protocols {
+                pam: true,
+                ..Protocols::default()
+            };
+            peer.send(&pam.reply()).await;
+            let ack = [0, op::ACK as u8, 0, op::EOT as u8];
+            assert_eq!(peer.read_exact(4).await, ack, "PAM start");
+            // Informational challenge (style 3) with a one-byte prompt.
+            peer.send(&[0, 129, 0, 3, 0, 1, 0, 1, b'i', 0]).await;
+            assert_eq!(peer.read_exact(4).await, ack, "informational reply");
+            // Password challenge (style 1) without a prompt.
+            peer.send(&[0, 129, 0, 1, 0, 1, 0, 0]).await;
+            let mut expected = vec![0, op::RESPONSE as u8];
+            expected.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+            expected.extend_from_slice(password.as_bytes());
+            if len % 2 != 0 {
+                expected.push(0);
+            }
+            expected.extend_from_slice(&[0, 12]);
+            let response = peer.read_group().await;
+            assert_eq!(response, expected, "password response, length {len}");
+            peer.send(&op::EXIT.to_be_bytes()).await;
+            peer
         };
-        peer.send(&pam.reply()).await;
-        let ack = [0, op::ACK as u8, 0, op::EOT as u8];
-        assert_eq!(peer.read_exact(4).await, ack, "PAM start");
-        // Informational challenge (style 3) with a one-byte prompt.
-        peer.send(&[0, 129, 0, 3, 0, 1, 0, 1, b'i', 0]).await;
-        assert_eq!(peer.read_exact(4).await, ack, "informational reply");
-        // Password challenge (style 1) without a prompt.
-        peer.send(&[0, 129, 0, 1, 0, 1, 0, 0]).await;
-        let response = peer.read_exact(262).await;
-        let mut expected = vec![0, op::RESPONSE as u8, 1, 0];
-        expected.extend_from_slice(password.as_bytes());
-        expected.extend_from_slice(&[0, 0, 12]);
-        assert_eq!(response, expected, "password response");
-        peer.send(&op::EXIT.to_be_bytes()).await;
-        peer
-    };
-    let (conn, _peer) = tokio::join!(Connection::connect(params), script);
-    let err = conn.err().expect("SQ_EXIT must fail the login");
-    assert!(matches!(err, Error::Authentication(_)), "{err:?}");
+        let (conn, _peer) = tokio::join!(Connection::connect(params), script);
+        let err = conn.err().expect("SQ_EXIT must fail the login");
+        assert!(matches!(err, Error::Authentication(_)), "{err:?}");
+    }
 }

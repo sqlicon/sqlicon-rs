@@ -123,16 +123,20 @@ async fn pam_handshake(stream: &mut SqliStream, password: &str) -> Result<()> {
                 stream.write_all(&resp).await?;
                 stream.flush().await?;
             } else {
-                // Password prompt: reply with password
+                // Password prompt: SQ_RESPONSE <len> <password> [pad] SQ_EOT, as the Informix
+                // client's _sqpamverify sends it: the length counts the password only (no
+                // NUL), padded to an even size.
                 let pass_bytes = password.as_bytes();
-                // Exact final size (opcode, length, password, NUL, pad, EOT) so the
-                // buffer never reallocates and leaves a stray copy of the password.
-                let mut resp = bytes::BytesMut::with_capacity(pass_bytes.len() + 8);
+                let pass_len = u16::try_from(pass_bytes.len()).map_err(|_| {
+                    Error::InvalidArgument("password exceeds the PAM response limit".into())
+                })?;
+                // Exact final size (opcode, length, password, pad, EOT) so the buffer
+                // never reallocates and leaves a stray copy of the password.
+                let mut resp = bytes::BytesMut::with_capacity(pass_bytes.len() + 7);
                 resp.extend_from_slice(&[0x00, Opcode::Response as u8]);
-                resp.extend_from_slice(&((pass_bytes.len() + 1) as u16).to_be_bytes());
+                resp.extend_from_slice(&pass_len.to_be_bytes());
                 resp.extend_from_slice(pass_bytes);
-                resp.extend_from_slice(&[0x00]); // NUL
-                if (pass_bytes.len() + 1) % 2 != 0 {
+                if !pass_bytes.len().is_multiple_of(2) {
                     resp.extend_from_slice(&[0x00]); // Pad
                 }
                 resp.extend_from_slice(&[0x00, Opcode::Eot as u8]);
