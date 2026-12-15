@@ -1,3 +1,9 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use sqlicon_rs::profile::crypto::{decrypt_profile_secret, encrypt_profile_secret};
 use sqlicon_rs::profile::store::{Profile, ProfileStore};
 use std::fs;

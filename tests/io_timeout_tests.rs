@@ -16,7 +16,7 @@ async fn connect_to_silent_server_fails_with_timeout() {
         socket
     });
 
-    let params = ConnectParams::new("127.0.0.1", &port.to_string(), "ol_test")
+    let params = ConnectParams::new("127.0.0.1", port.to_string(), "ol_test")
         .credentials("user", "secret")
         .io_timeout(Duration::from_millis(50));
     let res = Connection::connect(params).await;

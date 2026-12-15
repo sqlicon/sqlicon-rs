@@ -3,6 +3,12 @@
 //! must leave the output untouched, malformed payloads, and every single-byte mutation of
 //! valid payloads (each must decode to a value that re-encodes to the same bytes, or fail).
 
+#![expect(
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use sqlicon_rs::Error;
 use sqlicon_rs::types::decimal::{
     DECIMAL_WIRE_CAPACITY, Decimal, decimal_decode_wire, decimal_encode_wire,
@@ -108,7 +114,7 @@ fn every_exponent_with_every_single_group() {
         for group in 1u8..100 {
             for negative in [false, true] {
                 let mut bytes = [0u8; DECIMAL_WIRE_CAPACITY];
-                let biased = (exponent + 64) as u8;
+                let biased = u8::try_from(exponent + 64).unwrap();
                 bytes[0] = if negative { 127 - biased } else { 128 + biased };
                 bytes[1] = if negative { 100 - group } else { group };
                 let decoded = decimal_decode_wire(&bytes, FLOATING32).unwrap();
@@ -130,9 +136,12 @@ fn every_exponent_with_every_single_group() {
     }
 }
 
+/// Input text, target qualifier, expected error class.
+type FailureCase = (&'static str, u16, fn(&Error) -> bool);
+
 #[test]
 fn target_failures_leave_the_output_untouched() {
-    let cases: [(&str, u16, fn(&Error) -> bool); 11] = [
+    let cases: [FailureCase; 11] = [
         ("123.45001", FIXED8_4, |e| matches!(e, Error::Inexact(_))),
         ("10000", FIXED8_4, |e| matches!(e, Error::OutOfRange(_))),
         ("1e-131", FLOATING32, |e| matches!(e, Error::OutOfRange(_))),

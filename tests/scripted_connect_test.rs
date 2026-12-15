@@ -170,14 +170,14 @@ async fn pam_dialog_sends_the_whole_password_and_reports_exit() {
                 ..Protocols::default()
             };
             peer.send(&pam.reply()).await;
-            let ack = [0, op::ACK as u8, 0, op::EOT as u8];
+            let ack = [op::ACK.to_be_bytes(), op::EOT.to_be_bytes()].concat();
             assert_eq!(peer.read_exact(4).await, ack, "PAM start");
             // Informational challenge (style 3) with a one-byte prompt.
             peer.send(&[0, 129, 0, 3, 0, 1, 0, 1, b'i', 0]).await;
             assert_eq!(peer.read_exact(4).await, ack, "informational reply");
             // Password challenge (style 1) without a prompt.
             peer.send(&[0, 129, 0, 1, 0, 1, 0, 0]).await;
-            let mut expected = vec![0, op::RESPONSE as u8];
+            let mut expected = op::RESPONSE.to_be_bytes().to_vec();
             expected.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
             expected.extend_from_slice(password.as_bytes());
             if len % 2 != 0 {

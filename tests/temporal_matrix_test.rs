@@ -13,6 +13,13 @@
 //!
 //! `SQLI_FUZZ_SEED` picks another seed; `SQLI_FUZZ_ONLY=<n>` runs one case.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use sqlicon_rs::types::datetime::{
     TemporalField, TemporalRange, datetime_decode_wire, datetime_encode_wire, interval_decode_wire,
     interval_encode_wire,
@@ -67,7 +74,7 @@ impl Rng {
         x ^= x >> 7;
         x ^= x << 17;
         self.0 = x;
-        (x % u64::from(limit)) as u32
+        u32::try_from(x % u64::from(limit)).unwrap()
     }
 }
 
@@ -226,12 +233,12 @@ fn make_wire(c: &Case) -> Option<Wire> {
     let start = if c.start == FRACTION {
         12
     } else {
-        c.start as u32 * 2
+        u32::try_from(c.start).unwrap() * 2
     };
     let end = if c.end == FRACTION {
         10 + c.scale
     } else {
-        c.end as u32 * 2
+        u32::try_from(c.end).unwrap() * 2
     };
     let digits = if c.start == FRACTION {
         c.scale
@@ -247,7 +254,7 @@ fn make_wire(c: &Case) -> Option<Wire> {
     if length > 20 || digits > 255 {
         return None;
     }
-    let qualifier = ((digits << 8) | (start << 4) | end) as u16;
+    let qualifier = u16::try_from((digits << 8) | (start << 4) | end).unwrap();
     let mut bytes = vec![0u8; length];
     if c.is_null {
         return Some(Wire { bytes, qualifier });
@@ -280,8 +287,9 @@ fn make_wire(c: &Case) -> Option<Wire> {
     // The exponent counts the pairs up to SECOND only (FRACTION pairs follow the point).
     let mut exponent = 0i32;
     if c.start != FRACTION {
-        let whole_pairs = leading.div_ceil(2) + (c.end.min(SECOND) - c.start) as u32;
-        exponent = (whole_pairs + (SECOND - c.end.min(SECOND)) as u32) as i32;
+        let whole_pairs = leading.div_ceil(2) + u32::try_from(c.end.min(SECOND) - c.start).unwrap();
+        let trailing = u32::try_from(SECOND - c.end.min(SECOND)).unwrap();
+        exponent = i32::try_from(whole_pairs + trailing).unwrap();
     }
     let mut first = 0;
     while first < pairs.len() && pairs[first] == 0 {
@@ -299,7 +307,7 @@ fn make_wire(c: &Case) -> Option<Wire> {
     if count - first > length - 1 || !(-64..64).contains(&exponent) {
         return None;
     }
-    let encoded = (exponent + 64) as u8;
+    let encoded = u8::try_from(exponent + 64).unwrap();
     bytes[0] = encoded | 128;
     bytes[1..1 + count - first].copy_from_slice(&pairs[first..count]);
     if c.negative {
@@ -329,7 +337,7 @@ fn range_of(c: &Case) -> TemporalRange {
     TemporalRange {
         first: TEMPORAL_FIELDS[c.start],
         last: TEMPORAL_FIELDS[c.end],
-        fractional_digits: c.scale as u8,
+        fractional_digits: u8::try_from(c.scale).unwrap(),
     }
 }
 
@@ -339,8 +347,8 @@ fn expected_fields(c: &Case) -> [u64; 7] {
     if c.is_null {
         return out;
     }
-    for f in c.start..=c.end {
-        out[f] = u64::from(c.fields[f]);
+    for (slot, &field) in out.iter_mut().zip(&c.fields).take(c.end + 1).skip(c.start) {
+        *slot = u64::from(field);
     }
     if c.end == FRACTION {
         out[FRACTION] = u64::from(c.fields[FRACTION]) * u64::from(power10(9 - c.scale));
@@ -458,7 +466,7 @@ impl Value {
         let leading = if c.start == FRACTION {
             0
         } else {
-            c.precision as u8
+            u8::try_from(c.precision).unwrap()
         };
         match self {
             Self::DateTime(v) => ParameterValue::datetime(v),

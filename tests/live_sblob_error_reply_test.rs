@@ -1,6 +1,11 @@
 //! Live check that smart-LOB calls on an unknown descriptor fail fast with the server's
 //! SQLCODE and leave the connection usable (skipped when unreachable).
 
+#![expect(
+    clippy::panic,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use std::time::Duration;
 
 use sqlicon_rs::{ConnectParams, Connection, Error};

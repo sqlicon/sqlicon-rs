@@ -223,19 +223,19 @@ fn test_all_native_wire_fixtures_from_c() {
                 assert_eq!(d.to_string(), fixture.text, "{}: text", fixture.name);
             }
             ColumnType::Decimal | ColumnType::Money => {
-                let dec = decimal_decode_wire(&wire_buf, fixture.qualifier as u16)
+                let dec = decimal_decode_wire(&wire_buf, u16::try_from(fixture.qualifier).unwrap())
                     .expect(fixture.name);
                 assert_eq!(dec.is_null, fixture.is_null, "{}: is_null", fixture.name);
                 assert_eq!(dec.to_string(), fixture.text, "{}: text", fixture.name);
             }
             ColumnType::DateTime => {
-                let dt = datetime_decode_wire(&wire_buf, fixture.qualifier as u16)
+                let dt = datetime_decode_wire(&wire_buf, u16::try_from(fixture.qualifier).unwrap())
                     .expect(fixture.name);
                 assert_eq!(dt.is_null, fixture.is_null, "{}: is_null", fixture.name);
                 assert_eq!(dt.to_string(), fixture.text, "{}: text", fixture.name);
             }
             ColumnType::Interval => {
-                let it = interval_decode_wire(&wire_buf, fixture.qualifier as u16)
+                let it = interval_decode_wire(&wire_buf, u16::try_from(fixture.qualifier).unwrap())
                     .expect(fixture.name);
                 assert_eq!(it.is_null, fixture.is_null, "{}: is_null", fixture.name);
                 assert_eq!(it.to_string(), fixture.text, "{}: text", fixture.name);

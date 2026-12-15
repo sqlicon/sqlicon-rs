@@ -1,6 +1,11 @@
 //! Live checks of the `sqlicon-rs` binary's script execution: line-by-line order, bail,
 //! `.quit`, and exit codes (skipped when the server is unreachable).
 
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};

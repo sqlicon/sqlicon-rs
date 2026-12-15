@@ -1,5 +1,10 @@
 //! Live cursor-lifecycle checks against the PAM test server (skipped when unreachable).
 
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use sqlicon_rs::{ConnectParams, Connection, Error, ParameterValue};
 
 fn params(database: &str) -> ConnectParams {

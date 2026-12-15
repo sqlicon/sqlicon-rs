@@ -10,6 +10,14 @@
 //! reply, so [`Peer::read_group`] ends a group when the client sends nothing more for
 //! [`GROUP_QUIET`]. (Looking for a closing `SQ_EOT` does not work: a payload word can be 12,
 //! and `SQ_EOT` + `SQ_BEGIN`/`SQ_CMMTWORK` packets start with it instead.)
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
 #![allow(dead_code)]
 
 use sqlicon_rs::{ConnectParams, Connection};
@@ -397,7 +405,7 @@ pub fn describe(statement_type: u16, statement_id: u16, columns: &[Col<'_>]) -> 
         name_index += u32::try_from(c.0.len()).unwrap() + 1;
     }
     out.extend_from_slice(&names);
-    if names.len() % 2 != 0 {
+    if !names.len().is_multiple_of(2) {
         out.push(0);
     }
     out
@@ -409,7 +417,7 @@ pub fn tuple(payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_be_bytes()); // warnings
     out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
     out.extend_from_slice(payload);
-    if payload.len() % 2 != 0 {
+    if !payload.len().is_multiple_of(2) {
         out.push(0);
     }
     out
@@ -433,7 +441,7 @@ pub fn err(sqlcode: i16, isamcode: i16, message: &str) -> Vec<u8> {
     out.extend_from_slice(&0u16.to_be_bytes()); // statement offset
     out.extend_from_slice(&u16::try_from(message.len()).unwrap().to_be_bytes());
     out.extend_from_slice(message.as_bytes());
-    if message.len() % 2 != 0 {
+    if !message.len().is_multiple_of(2) {
         out.push(0);
     }
     out

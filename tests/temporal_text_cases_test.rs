@@ -16,7 +16,7 @@ fn range(first: TemporalField, last: TemporalField, fractional_digits: u8) -> Te
     }
 }
 
-use TemporalField::{Day, Fraction, Hour, Minute, Month, Second, Unknown, Year};
+use TemporalField::{Day, Fraction, Minute, Month, Second, Unknown, Year};
 
 #[test]
 fn date_calendar() {

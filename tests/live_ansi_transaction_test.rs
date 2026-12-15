@@ -1,5 +1,11 @@
 //! Live transaction tracking against an ANSI-mode database (skipped when unreachable).
 
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use sqlicon_rs::{ConnectParams, Connection};
 
 fn params(database: &str) -> ConnectParams {

@@ -110,7 +110,7 @@ fn test_all_descriptors_exhaustive() {
     for descriptor in 0..=u16::MAX {
         let precision = (descriptor >> 8) as u8;
         let scale = (descriptor & 0xff) as u8;
-        let valid = precision >= 1 && precision <= 32 && (scale <= precision || scale == 255);
+        let valid = (1..=32).contains(&precision) && (scale <= precision || scale == 255);
         match decimal_wire_size(descriptor) {
             Ok(width) => {
                 assert!(valid, "Descriptor 0x{:04x} should not be valid", descriptor);

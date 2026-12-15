@@ -144,7 +144,7 @@ fn test_all_temporal_qualifiers() {
                 } else {
                     (if start == 0 { 4 } else { 2 }) + last - start * 2
                 };
-                let qualifier = ((digits << 8) | (start * 2 << 4) | last) as u16;
+                let qualifier = u16::try_from((digits << 8) | ((start * 2) << 4) | last).unwrap();
 
                 if temporal_wire_size(qualifier, false).is_ok() {
                     datetime_count += 1;
@@ -161,7 +161,8 @@ fn test_all_temporal_qualifiers() {
                     } else {
                         precision + last - start * 2
                     };
-                    let int_qualifier = ((int_digits << 8) | (start * 2 << 4) | last) as u16;
+                    let int_qualifier =
+                        u16::try_from((int_digits << 8) | ((start * 2) << 4) | last).unwrap();
                     if temporal_wire_size(int_qualifier, true).is_ok() {
                         interval_count += 1;
                     }

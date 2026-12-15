@@ -1,6 +1,13 @@
 //! Query, prepare, transaction and batch scenarios from libsqli's `test/test_integration.c`
 //! and `test/test_sqli_dispatch.c`, run against [`support::ScriptedServer`].
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 mod support;
 
 use sqlicon_rs::{Error, ParameterValue};
@@ -62,7 +69,7 @@ async fn query_returns_rows_and_sends_libsqli_frames() {
             prepare.extend_from_slice(&u16::try_from(SELECT.len()).unwrap().to_be_bytes());
         }
         prepare.extend_from_slice(SELECT.as_bytes());
-        if SELECT.len() % 2 != 0 {
+        if !SELECT.len().is_multiple_of(2) {
             prepare.push(0);
         }
         prepare.extend_from_slice(&[0, 22, 0, 49, 0, 12]);
@@ -281,7 +288,10 @@ async fn commit_ends_the_transaction() {
     };
     let (open, requests) = tokio::join!(client, peer.serve(|_| [done(0), eot()].concat()));
     assert!(!open);
-    assert_eq!(requests.last().unwrap(), &[0, 12, 0, op::COMMIT as u8]);
+    assert_eq!(
+        requests.last().unwrap(),
+        &[op::EOT.to_be_bytes(), op::COMMIT.to_be_bytes()].concat()
+    );
 }
 
 const BATCH_START: u16 = 141;
@@ -482,7 +492,7 @@ fn blob_chunk(data: &[u8]) -> Vec<u8> {
     let mut out = op::BLOB.to_be_bytes().to_vec();
     out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
     out.extend_from_slice(data);
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         out.push(0);
     }
     out
@@ -538,7 +548,8 @@ async fn byte_and_text_columns_are_fetched_with_fetchblob() {
         .filter(|r| command(r) == op::FETCHBLOB)
         .collect();
     assert_eq!(fetches.len(), 3, "no FETCHBLOB for the NULL locator");
-    let mut expected = vec![0, 4, 0, 3, 0, op::FETCHBLOB as u8];
+    let mut expected = vec![0, 4, 0, 3];
+    expected.extend_from_slice(&op::FETCHBLOB.to_be_bytes());
     expected.extend_from_slice(&locator(1, false));
     expected.extend_from_slice(&[0, 12]);
     assert_eq!(fetches[0], &expected);

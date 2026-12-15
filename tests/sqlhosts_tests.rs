@@ -1,3 +1,8 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use sqlicon_rs::connection::{find_sqlhosts_entry, parse_sqlhosts};
 use sqlicon_rs::ConnectParams;
 use std::io::Write;

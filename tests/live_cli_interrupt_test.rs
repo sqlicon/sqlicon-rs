@@ -1,6 +1,11 @@
 //! Live checks of Ctrl+C (SIGINT) in the `sqlicon-rs` binary: a running INSERT is canceled
 //! on the server, a running SELECT stops, and the script ends with exit code 130 (skipped
 //! when the server is unreachable).
+
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read};

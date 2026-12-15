@@ -4,6 +4,12 @@
 //! actually negotiates TLS (handshake, cert verification, hostname checking), the same way
 //! libsqli's `sqli_tls_connect` wraps the raw socket in OpenSSL before any SQLI bytes flow.
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
+)]
+
 use rcgen::{generate_simple_self_signed, CertifiedKey};
 use sqlicon_rs::{ConnectParams, SqliStream, SslMode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
