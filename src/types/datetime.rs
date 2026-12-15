@@ -591,6 +591,13 @@ impl DateTime {
         let mut nanosecond: u32 = 0;
 
         for field_idx in first..=last {
+            // Optional zero before a fraction-only point (`0.1200`), as in libsqli.
+            if field_idx == first
+                && field_idx == TemporalField::Fraction as u8
+                && bytes.get(pos) == Some(&b'0')
+            {
+                pos += 1;
+            }
             if field_idx != first || field_idx == TemporalField::Fraction as u8 {
                 let got = bytes.get(pos).copied();
                 let valid_sep = match field_idx {
@@ -661,17 +668,17 @@ impl DateTime {
         })
     }
 
-    /// Parses an ISO-8601 timestamp (`YYYY-MM-DD[T| ]HH:MM:SS[.f{1..5}]`), inferring the
-    /// [`TemporalRange`] automatically.
+    /// Parses an ISO-8601 timestamp (`YYYY-MM-DD[T| ]HH:MM:SS[.f{1..9}]`), inferring the
+    /// [`TemporalRange`] automatically. Unlike libsqli, a space is accepted for the `T`.
     ///
     /// # Errors
     /// Returns [`Error::InvalidArgument`] or [`Error::OutOfRange`] on malformed input.
     pub fn parse_iso(text: &str) -> Result<Self> {
         let range = if let Some(dot_pos) = text.find('.') {
             let frac_len = text.len().saturating_sub(dot_pos + 1);
-            if !(1..=5).contains(&frac_len) {
+            if !(1..=usize::from(MAX_FRACTIONAL_DIGITS)).contains(&frac_len) {
                 return Err(Error::InvalidArgument(format!(
-                    "ISO datetime fractional precision must be 1..=5 digits in '{text}'"
+                    "ISO datetime fractional precision must be 1..=9 digits in '{text}'"
                 )));
             }
             let frac_u8 = u8::try_from(frac_len)
@@ -967,6 +974,13 @@ impl Interval {
         let mut nanosecond: u32 = 0;
 
         for field_idx in first..=last {
+            // Optional zero before a fraction-only point (`0.1200`), as in libsqli.
+            if field_idx == first
+                && field_idx == TemporalField::Fraction as u8
+                && bytes.get(pos) == Some(&b'0')
+            {
+                pos += 1;
+            }
             if field_idx != first || field_idx == TemporalField::Fraction as u8 {
                 let got = bytes.get(pos).copied();
                 let valid_sep = match field_idx {
@@ -1316,7 +1330,18 @@ mod tests {
         assert_eq!(pre_epoch.to_epoch_sec().unwrap(), -1);
 
         assert!("2026-13-01T00:00:00".parse::<DateTime>().is_err());
-        assert!("2026-01-01T00:00:00.123456".parse::<DateTime>().is_err());
+        // Up to nine fraction digits parse, as in libsqli; the wire carries at most five.
+        let fine: DateTime = "2026-01-01T00:00:00.123456789".parse().unwrap();
+        assert_eq!(fine.nanosecond, 123_456_789);
+        assert!(matches!(
+            fine.range.datetime_qualifier(),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(
+            "2026-01-01T00:00:00.1234567890"
+                .parse::<DateTime>()
+                .is_err()
+        );
     }
 
     #[test]
