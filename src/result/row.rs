@@ -484,6 +484,44 @@ impl Row {
         })
     }
 
+    /// Checks the column type first (so a NULL of the wrong type is still a mismatch, as in
+    /// libsqli), then returns the column and its bytes, or `None` if the value is NULL.
+    fn typed_raw(
+        &self,
+        index: usize,
+        accepts: fn(ColumnType) -> bool,
+        expected: &'static str,
+    ) -> Result<Option<(&ColumnInfo, &[u8])>> {
+        let col = self.column_checked(index)?;
+        if !accepts(col.col_type) {
+            return Err(Error::TypeMismatch {
+                expected,
+                found: col.col_type.name(),
+            });
+        }
+        Ok(self.get_raw_column(index)?.map(|raw| (col, raw)))
+    }
+
+    /// Decodes the one-byte BOOLEAN wire value as libsqli's `decode_boolean`.
+    fn decode_bool_slice(raw: &[u8]) -> Result<bool> {
+        match raw {
+            [0 | b'0' | b'f' | b'F' | b'n' | b'N'] => Ok(false),
+            [1 | 0xFF | b'1' | b't' | b'T' | b'y' | b'Y'] => Ok(true),
+            _ => Err(Error::Protocol(format!(
+                "Invalid BOOLEAN wire value {raw:02x?}"
+            ))),
+        }
+    }
+
+    fn decimal_qualifier(col: &ColumnInfo) -> Result<u16> {
+        u16::try_from(col.encoded_length).map_err(|_| {
+            Error::Protocol(format!(
+                "Invalid decimal qualifier length {}",
+                col.encoded_length
+            ))
+        })
+    }
+
     fn decode_int8_slice(raw: &[u8]) -> Result<i64> {
         let bytes: [u8; 10] = raw.try_into().map_err(|_| {
             Error::Protocol(format!(
@@ -492,8 +530,8 @@ impl Row {
             ))
         })?;
         let sign = i16::from_be_bytes([bytes[0], bytes[1]]);
-        if sign == 0 {
-            return Ok(0);
+        if sign != 1 && sign != -1 {
+            return Err(Error::Protocol(format!("Invalid INT8 sign word {sign}")));
         }
         let lo = u64::from(u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]));
         let hi = u64::from(u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]));
@@ -547,195 +585,158 @@ impl Row {
     }
 
     /// Reads an integer-compatible column (`SMALLINT`, `INTEGER`, `SERIAL`, `BIGINT`,
-    /// `BIGSERIAL`, `INT8`, `SERIAL8`, or integral `DECIMAL`/`MONEY`) as `i64`.
+    /// `BIGSERIAL`, `INT8`, `SERIAL8`, `BOOLEAN` as 0/1, or integral `DECIMAL`/`MONEY`) as
+    /// `i64`.
     ///
     /// # Errors
-    /// - [`Error::TypeMismatch`] if the column is not an integer or decimal type.
+    /// - [`Error::TypeMismatch`] if the column is of another type, even when NULL.
     /// - [`Error::Inexact`] if a `DECIMAL`/`MONEY` column has a non-zero fractional part.
     /// - [`Error::OutOfRange`] if the value does not fit in `i64`.
+    /// - [`Error::Protocol`] for a malformed wire value.
     pub fn get_i64(&self, index: usize) -> Result<Option<i64>> {
-        let col = self.column_checked(index)?;
-        let Some(raw) = self.get_raw_column(index)? else {
+        let Some((col, raw)) = self.typed_raw(
+            index,
+            |t| is_integer_type(t) || is_decimal_type(t),
+            "integer or decimal",
+        )?
+        else {
             return Ok(None);
         };
-        match col.col_type {
+        if is_decimal_type(col.col_type) {
+            let dec = decimal_decode_wire(raw, Self::decimal_qualifier(col)?)?;
+            return if dec.is_null {
+                Ok(None)
+            } else {
+                dec.to_i64().map(Some)
+            };
+        }
+        Self::decode_integer(col.col_type, raw).map(Some)
+    }
+
+    /// Decodes a non-NULL value of an [`is_integer_type`] column.
+    fn decode_integer(col_type: ColumnType, raw: &[u8]) -> Result<i64> {
+        let wire_len = |what: &str| Error::Protocol(format!("Invalid {what} wire length"));
+        match col_type {
             ColumnType::SmallInt => {
-                let bytes: [u8; 2] = raw
-                    .try_into()
-                    .map_err(|_| Error::Protocol("Invalid SmallInt wire length".into()))?;
-                Ok(Some(i64::from(i16::from_be_bytes(bytes))))
-            }
-            ColumnType::Int | ColumnType::Serial => {
-                let bytes: [u8; 4] = raw
-                    .try_into()
-                    .map_err(|_| Error::Protocol("Invalid Int wire length".into()))?;
-                Ok(Some(i64::from(i32::from_be_bytes(bytes))))
+                let bytes: [u8; 2] = raw.try_into().map_err(|_| wire_len("SmallInt"))?;
+                Ok(i64::from(i16::from_be_bytes(bytes)))
             }
             ColumnType::BigInt | ColumnType::BigSerial => {
-                let bytes: [u8; 8] = raw
-                    .try_into()
-                    .map_err(|_| Error::Protocol("Invalid BigInt wire length".into()))?;
-                Ok(Some(i64::from_be_bytes(bytes)))
+                let bytes: [u8; 8] = raw.try_into().map_err(|_| wire_len("BigInt"))?;
+                Ok(i64::from_be_bytes(bytes))
             }
-            ColumnType::Int8 | ColumnType::Serial8 => Ok(Some(Self::decode_int8_slice(raw)?)),
-            ColumnType::Decimal | ColumnType::Money => {
-                let qual = u16::try_from(col.encoded_length).map_err(|_| {
-                    Error::Protocol(format!(
-                        "Invalid decimal qualifier length {}",
-                        col.encoded_length
-                    ))
-                })?;
-                let dec = decimal_decode_wire(raw, qual)?;
-                if dec.is_null {
-                    return Ok(None);
-                }
-                Ok(Some(dec.to_i64()?))
+            ColumnType::Int8 | ColumnType::Serial8 => Self::decode_int8_slice(raw),
+            ColumnType::Bool | ColumnType::DBoolean => Ok(i64::from(Self::decode_bool_slice(raw)?)),
+            _ => {
+                let bytes: [u8; 4] = raw.try_into().map_err(|_| wire_len("Int"))?;
+                Ok(i64::from(i32::from_be_bytes(bytes)))
             }
-            _ => Err(Error::TypeMismatch {
-                expected: "integer or decimal",
-                found: col.col_type.name(),
-            }),
         }
     }
 
-    /// Reads a numeric column (`FLOAT`, `SMALLFLOAT`, `DECIMAL`, `MONEY`, or integer types)
-    /// as `f64`.
+    /// Reads a numeric column (`FLOAT`, `SMALLFLOAT`, `DECIMAL`, `MONEY`, integer types, or
+    /// `BOOLEAN` as 0/1) as `f64`.
     ///
     /// # Errors
-    /// Returns [`Error::TypeMismatch`] if the column is not a numeric type.
+    /// [`Error::TypeMismatch`] if the column is not numeric, even when NULL;
+    /// [`Error::OutOfRange`] for NaN, an infinity, or a decimal beyond `f64`;
+    /// [`Error::Protocol`] for a malformed wire value.
     pub fn get_f64(&self, index: usize) -> Result<Option<f64>> {
-        let col = self.column_checked(index)?;
-        let Some(raw) = self.get_raw_column(index)? else {
+        let accepts = |t| {
+            is_integer_type(t)
+                || is_decimal_type(t)
+                || matches!(t, ColumnType::Float | ColumnType::SmallFloat)
+        };
+        let Some((col, raw)) = self.typed_raw(index, accepts, "floating-point or numeric")? else {
             return Ok(None);
         };
-        match col.col_type {
+        let value = match col.col_type {
             ColumnType::Float => {
                 let bytes: [u8; 8] = raw
                     .try_into()
                     .map_err(|_| Error::Protocol("Invalid Float wire length".into()))?;
-                Ok(Some(f64::from_be_bytes(bytes)))
+                f64::from_be_bytes(bytes)
             }
             ColumnType::SmallFloat => {
                 let bytes: [u8; 4] = raw
                     .try_into()
                     .map_err(|_| Error::Protocol("Invalid SmallFloat wire length".into()))?;
-                Ok(Some(f64::from(f32::from_be_bytes(bytes))))
+                f64::from(f32::from_be_bytes(bytes))
             }
             ColumnType::Decimal | ColumnType::Money => {
-                let qual = u16::try_from(col.encoded_length).map_err(|_| {
-                    Error::Protocol(format!(
-                        "Invalid decimal qualifier length {}",
-                        col.encoded_length
-                    ))
-                })?;
-                let dec = decimal_decode_wire(raw, qual)?;
+                let dec = decimal_decode_wire(raw, Self::decimal_qualifier(col)?)?;
                 if dec.is_null {
                     return Ok(None);
                 }
-                let parsed = dec.to_string().parse::<f64>().map_err(|_| {
-                    Error::OutOfRange(format!("Decimal value '{dec}' cannot be represented as f64"))
-                })?;
-                if !parsed.is_finite() {
-                    return Err(Error::OutOfRange(format!(
-                        "Decimal value '{dec}' overflows f64"
-                    )));
-                }
-                Ok(Some(parsed))
+                dec.to_string().parse::<f64>().map_err(|_| {
+                    Error::OutOfRange(format!(
+                        "Decimal value '{dec}' cannot be represented as f64"
+                    ))
+                })?
             }
-            ColumnType::SmallInt
-            | ColumnType::Int
-            | ColumnType::Serial
-            | ColumnType::BigInt
-            | ColumnType::BigSerial
-            | ColumnType::Int8
-            | ColumnType::Serial8 => {
-                let Some(v) = self.get_i64(index)? else {
-                    return Ok(None);
-                };
-                // Lossy conversion for integers > 2^53 is inherent to IEEE-754 double and
-                // matches libsqli's sqli_result_get_double.
-                Ok(Some(v as f64))
-            }
-            _ => Err(Error::TypeMismatch {
-                expected: "floating-point or numeric",
-                found: col.col_type.name(),
-            }),
+            // Lossy for integers beyond 2^53, inherent to IEEE-754 and matching libsqli's
+            // sqli_result_get_double.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "documented lossy i64 -> f64 conversion, as libsqli"
+            )]
+            other => Self::decode_integer(other, raw)? as f64,
+        };
+        if !value.is_finite() {
+            return Err(Error::OutOfRange(format!(
+                "Column {index} value {value} is not a finite number"
+            )));
         }
+        Ok(Some(value))
     }
 
     /// Reads a floating-point column (`SMALLFLOAT` or `FLOAT`) as `f32`.
     ///
     /// # Errors
-    /// Returns [`Error::TypeMismatch`] if the column is not `SMALLFLOAT` or `FLOAT`.
+    /// [`Error::TypeMismatch`] if the column is not `SMALLFLOAT` or `FLOAT`, even when NULL;
+    /// [`Error::OutOfRange`] for NaN, an infinity, or a `FLOAT` beyond `f32`;
+    /// [`Error::Protocol`] for a malformed wire value.
     pub fn get_f32(&self, index: usize) -> Result<Option<f32>> {
-        let col = self.column_checked(index)?;
-        let Some(raw) = self.get_raw_column(index)? else {
+        let accepts = |t| matches!(t, ColumnType::Float | ColumnType::SmallFloat);
+        let Some((col, raw)) = self.typed_raw(index, accepts, "SMALLFLOAT or FLOAT")? else {
             return Ok(None);
         };
-        match col.col_type {
-            ColumnType::SmallFloat => {
-                let bytes: [u8; 4] = raw
-                    .try_into()
-                    .map_err(|_| Error::Protocol("Invalid SmallFloat wire length".into()))?;
-                Ok(Some(f32::from_be_bytes(bytes)))
-            }
-            ColumnType::Float => {
-                let bytes: [u8; 8] = raw
-                    .try_into()
-                    .map_err(|_| Error::Protocol("Invalid Float wire length".into()))?;
-                let d = f64::from_be_bytes(bytes);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "explicit f64 -> f32 narrowing checked for infinity overflow below"
-                )]
-                let f = d as f32;
-                if d.is_finite() && !f.is_finite() {
-                    return Err(Error::OutOfRange("Float value overflows f32".into()));
-                }
-                Ok(Some(f))
-            }
-            _ => Err(Error::TypeMismatch {
-                expected: "SMALLFLOAT or FLOAT",
-                found: col.col_type.name(),
-            }),
+        let value = if col.col_type == ColumnType::SmallFloat {
+            let bytes: [u8; 4] = raw
+                .try_into()
+                .map_err(|_| Error::Protocol("Invalid SmallFloat wire length".into()))?;
+            f32::from_be_bytes(bytes)
+        } else {
+            let bytes: [u8; 8] = raw
+                .try_into()
+                .map_err(|_| Error::Protocol("Invalid Float wire length".into()))?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "explicit f64 -> f32 narrowing, checked for overflow below"
+            )]
+            let narrowed = f64::from_be_bytes(bytes) as f32;
+            narrowed
+        };
+        if !value.is_finite() {
+            return Err(Error::OutOfRange(format!(
+                "Column {index} value {value} is not a finite f32"
+            )));
         }
+        Ok(Some(value))
     }
 
-    /// Reads a boolean column (`BOOL`, `DBOOLEAN`, or single-char text `'t'`/`'f'`/`'1'`/`'0'`)
-    /// as `bool`.
+    /// Reads a `BOOLEAN` column as `bool`.
     ///
     /// # Errors
-    /// Returns [`Error::TypeMismatch`] if the column is not boolean or character-typed.
+    /// [`Error::TypeMismatch`] for any other column type, even when NULL (as libsqli; read
+    /// `'t'`/`'f'` text with [`get_str`](Self::get_str)); [`Error::Protocol`] for a malformed
+    /// wire value.
     pub fn get_bool(&self, index: usize) -> Result<Option<bool>> {
-        let col = self.column_checked(index)?;
-        if !matches!(
-            col.col_type,
-            ColumnType::Bool
-                | ColumnType::DBoolean
-                | ColumnType::Char
-                | ColumnType::NChar
-                | ColumnType::VarChar
-                | ColumnType::NVarChar
-                | ColumnType::LVarChar
-        ) {
-            return Err(Error::TypeMismatch {
-                expected: "BOOLEAN",
-                found: col.col_type.name(),
-            });
-        }
-        let Some(raw) = self.get_raw_column(index)? else {
+        let accepts = |t| matches!(t, ColumnType::Bool | ColumnType::DBoolean);
+        let Some((_, raw)) = self.typed_raw(index, accepts, "BOOLEAN")? else {
             return Ok(None);
         };
-        let Some(&first) = raw.first() else {
-            return Ok(None);
-        };
-        match first {
-            0 | b'0' | b'f' | b'F' | b'n' | b'N' => Ok(Some(false)),
-            1 | 0xFF | b'1' | b't' | b'T' | b'y' | b'Y' => Ok(Some(true)),
-            _ => Err(Error::InvalidArgument(format!(
-                "Invalid boolean byte 0x{first:02x} in column {index}"
-            ))),
-        }
+        Self::decode_bool_slice(raw).map(Some)
     }
 
     pub fn get_interval(&self, index: usize) -> Result<Option<crate::types::datetime::Interval>> {
@@ -1001,6 +1002,26 @@ impl Row {
     }
 }
 
+/// Integer types readable by [`Row::get_i64`], with `BOOLEAN` as 0/1 (libsqli `integer_type`).
+fn is_integer_type(t: ColumnType) -> bool {
+    matches!(
+        t,
+        ColumnType::SmallInt
+            | ColumnType::Int
+            | ColumnType::Serial
+            | ColumnType::BigInt
+            | ColumnType::BigSerial
+            | ColumnType::Int8
+            | ColumnType::Serial8
+            | ColumnType::Bool
+            | ColumnType::DBoolean
+    )
+}
+
+fn is_decimal_type(t: ColumnType) -> bool {
+    matches!(t, ColumnType::Decimal | ColumnType::Money)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,6 +1097,80 @@ mod tests {
         let bool_cols = vec![ColumnInfo::new("flag", ColumnType::Bool, 0, 0, 0, 1)];
         let row = Row::new(vec![0u8, 0, 0, 0, 0], bool_cols);
         assert_eq!(row.get_raw_column(0).unwrap(), None);
+    }
+
+    /// A row with one column of `col_type` holding `wire`.
+    fn single(col_type: ColumnType, encoded_length: u32, wire: &[u8]) -> Row {
+        Row::new(
+            wire.to_vec(),
+            vec![ColumnInfo::new("c", col_type, 0, encoded_length, 0, 0)],
+        )
+    }
+
+    #[test]
+    fn typed_getters_check_the_type_before_null() {
+        let null_date = single(ColumnType::Date, 4, &i32::MIN.to_be_bytes());
+        assert!(null_date.is_null(0));
+        assert!(matches!(
+            null_date.get_i64(0),
+            Err(Error::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            null_date.get_f64(0),
+            Err(Error::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            null_date.get_f32(0),
+            Err(Error::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            null_date.get_bool(0),
+            Err(Error::TypeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn boolean_reads_as_number_and_only_booleans_read_as_bool() {
+        let t = single(ColumnType::Bool, 1, &[0, 0, 0, 0, 1, b't']);
+        assert_eq!(t.get_bool(0).unwrap(), Some(true));
+        assert_eq!(t.get_i64(0).unwrap(), Some(1));
+        assert_eq!(t.get_f64(0).unwrap(), Some(1.0));
+        let bad = single(ColumnType::Bool, 1, &[0, 0, 0, 0, 1, b'x']);
+        assert!(matches!(bad.get_bool(0), Err(Error::Protocol(_))));
+        let text = single(ColumnType::Char, 1, b"t");
+        assert!(matches!(text.get_bool(0), Err(Error::TypeMismatch { .. })));
+    }
+
+    #[test]
+    fn non_finite_floats_are_out_of_range() {
+        let nan = single(ColumnType::Float, 8, &f64::NAN.to_be_bytes());
+        assert!(matches!(nan.get_f64(0), Err(Error::OutOfRange(_))));
+        assert!(matches!(nan.get_f32(0), Err(Error::OutOfRange(_))));
+        let inf = single(ColumnType::SmallFloat, 4, &f32::INFINITY.to_be_bytes());
+        assert!(matches!(inf.get_f64(0), Err(Error::OutOfRange(_))));
+        assert!(matches!(inf.get_f32(0), Err(Error::OutOfRange(_))));
+        let big = single(ColumnType::Float, 8, &1e300f64.to_be_bytes());
+        assert!(matches!(big.get_f32(0), Err(Error::OutOfRange(_))));
+    }
+
+    #[test]
+    fn int8_sign_word_must_be_plus_or_minus_one() {
+        let mut wire = [0u8; 10];
+        wire[1] = 2; // sign word 2 (0 is the NULL marker)
+        wire[5] = 7; // low word 7
+        let bad = single(ColumnType::Int8, 10, &wire);
+        assert!(matches!(bad.get_i64(0), Err(Error::Protocol(_))));
+        wire[1] = 1;
+        assert_eq!(
+            single(ColumnType::Int8, 10, &wire).get_i64(0).unwrap(),
+            Some(7)
+        );
+        wire[0] = 0xFF;
+        wire[1] = 0xFF;
+        assert_eq!(
+            single(ColumnType::Int8, 10, &wire).get_i64(0).unwrap(),
+            Some(-7)
+        );
     }
 
     #[test]
