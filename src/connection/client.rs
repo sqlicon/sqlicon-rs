@@ -503,9 +503,7 @@ impl Connection {
                 ));
             }
         } else {
-            let port: u16 = params.service.parse().map_err(|_| {
-                Error::InvalidArgument(format!("Invalid port or service: {}", params.service))
-            })?;
+            let port = crate::transport::stream::resolve_service_port(&params.service)?;
 
             let ssl_enabled = params.ssl_enable || std::env::var("SQLI_SSL_ENABLE").is_ok_and(|v| {
                 matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")

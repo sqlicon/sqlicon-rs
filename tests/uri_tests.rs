@@ -115,3 +115,27 @@ fn test_connect_params_debug_redacts_password() {
     assert!(debug.contains("<redacted>"));
     assert!(debug.contains("admin"), "non-secret fields stay visible");
 }
+
+#[test]
+fn test_uri_bracketed_ipv6_host() {
+    let uri = "informix+onsoctcp://admin:pw@[::1]:9089/db?INFORMIXSERVER=srv";
+    let params = ConnectParams::from_uri(uri).expect("bracketed IPv6 host must parse");
+    assert_eq!(params.hostname, "::1");
+    assert_eq!(params.service, "9089");
+    assert_eq!(params.database.as_deref(), Some("db"));
+
+    let uri = "informix+onsoctcp://admin:pw@[fe80::1%25eth0]:sqlexec/db?INFORMIXSERVER=srv";
+    let params = ConnectParams::from_uri(uri).expect("service name after IPv6 host");
+    assert_eq!(params.service, "sqlexec");
+}
+
+#[test]
+fn test_uri_malformed_ipv6_host_is_rejected() {
+    for uri in [
+        "informix+onsoctcp://admin:pw@[::1/db?INFORMIXSERVER=srv",
+        "informix+onsoctcp://admin:pw@[::1]/db?INFORMIXSERVER=srv",
+        "informix+onsoctcp://admin:pw@[::1]9089/db?INFORMIXSERVER=srv",
+    ] {
+        assert!(ConnectParams::from_uri(uri).is_err(), "accepted {uri}");
+    }
+}

@@ -241,13 +241,19 @@ impl ConnectParams {
         let (hostname, service) = if scheme == "informix+onipcstr" {
             ("".to_string(), "".to_string())
         } else {
-            let (h, s) = match host_port.find(':') {
-                Some(idx) => (&host_port[..idx], &host_port[idx + 1..]),
-                None => {
-                    return Err(crate::error::Error::InvalidArgument(
-                        "Port is required for onsoctcp/onsocssl URI".into(),
-                    ));
-                }
+            let missing_port = || {
+                crate::error::Error::InvalidArgument(
+                    "Port is required for onsoctcp/onsocssl URI".into(),
+                )
+            };
+            // An IPv6 address is written in brackets, `[::1]:9089` (libsqli `sqli_uri.c`).
+            let (h, s) = if let Some(bracketed) = host_port.strip_prefix('[') {
+                let (h, after) = bracketed.split_once(']').ok_or_else(|| {
+                    crate::error::Error::InvalidArgument("Unterminated '[' in URI host".into())
+                })?;
+                (h, after.strip_prefix(':').ok_or_else(missing_port)?)
+            } else {
+                host_port.split_once(':').ok_or_else(missing_port)?
             };
             if h.is_empty() {
                 return Err(crate::error::Error::InvalidArgument(

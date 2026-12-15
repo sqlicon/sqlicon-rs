@@ -165,6 +165,52 @@ async fn shutdown_stream(stream: &mut InnerStream) -> std::io::Result<()> {
     }
 }
 
+/// Resolves an `sqlhosts`/URI service to a TCP port: a decimal port number, or a service
+/// name looked up in the system `services` file (`/etc/services`, on Windows
+/// `%SystemRoot%\System32\drivers\etc\services`), as libsqli gets via `getaddrinfo`.
+/// Other name-service sources (NIS, LDAP) are not consulted.
+///
+/// # Errors
+/// Returns [`Error::InvalidArgument`] if `service` is neither a valid port nor a known TCP
+/// service name.
+pub(crate) fn resolve_service_port(service: &str) -> Result<u16> {
+    if let Ok(port) = service.parse::<u16>() {
+        return Ok(port);
+    }
+    let unknown = || Error::InvalidArgument(format!("Invalid port or service: {service}"));
+    if service.is_empty() || service.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(unknown());
+    }
+    let content = std::fs::read_to_string(services_file_path()).map_err(|_| unknown())?;
+    tcp_port_from_services(&content, service).ok_or_else(unknown)
+}
+
+fn services_file_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        std::path::Path::new(&root).join("System32\\drivers\\etc\\services")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("/etc/services")
+    }
+}
+
+/// Finds the TCP port of `name` (service name or alias) in `services`-file content.
+fn tcp_port_from_services(content: &str, name: &str) -> Option<u16> {
+    content.lines().find_map(|line| {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut fields = line.split_whitespace();
+        let service = fields.next()?;
+        let (port, proto) = fields.next()?.split_once('/')?;
+        let matches = service == name || fields.any(|alias| alias == name);
+        (matches && proto.eq_ignore_ascii_case("tcp"))
+            .then(|| port.parse::<u16>().ok())
+            .flatten()
+    })
+}
+
 /// Reads a boolean environment variable the way libsqli's `parse_bool_env` does:
 /// `1`, `true`, `yes` or `on` (case-insensitive) are true, anything else is false.
 pub(crate) fn env_bool(name: &str) -> bool {
@@ -699,5 +745,49 @@ mod tests {
         peer.write_all(&[0, 12]).await.unwrap();
         assert_eq!(stream.read_u16().await.unwrap(), 12);
         assert!(!stream.is_poisoned());
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+
+    const SERVICES: &str = "\
+# comment line
+ssh             22/tcp
+sqlexec         9088/udp
+sqlexec         9088/tcp        ifx_tcp   # Informix
+sqlexec-ssl     9089/tcp
+";
+
+    #[test]
+    fn service_names_and_aliases_resolve_to_tcp_ports() {
+        assert_eq!(tcp_port_from_services(SERVICES, "sqlexec"), Some(9088));
+        assert_eq!(tcp_port_from_services(SERVICES, "ifx_tcp"), Some(9088));
+        assert_eq!(tcp_port_from_services(SERVICES, "sqlexec-ssl"), Some(9089));
+        assert_eq!(tcp_port_from_services(SERVICES, "Informix"), None);
+        assert_eq!(tcp_port_from_services(SERVICES, "nope"), None);
+    }
+
+    #[test]
+    fn numeric_services_parse_directly() {
+        assert_eq!(resolve_service_port("9089").unwrap(), 9089);
+        assert!(matches!(
+            resolve_service_port("99999"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            resolve_service_port(""),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_services_file_is_consulted() {
+        // "ssh" is listed in every common /etc/services.
+        if std::path::Path::new("/etc/services").exists() {
+            assert_eq!(resolve_service_port("ssh").unwrap(), 22);
+        }
     }
 }
