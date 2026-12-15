@@ -22,7 +22,7 @@ use crate::statement::insert_cursor::{
 use crate::statement::sql_lexer::is_read_only_sql;
 use crate::statement::{CallResult, CallStatement, PreparedStatement};
 use crate::transport::SqliStream;
-use crate::transport::stream::{env_bool, resolve_io_timeout};
+use crate::transport::stream::resolve_io_timeout;
 use crate::types::column_type::ColumnType;
 use bytes::{BufMut, BytesMut};
 use std::collections::{HashMap, HashSet};
@@ -203,8 +203,25 @@ fn server_length(announced: u32, limit: usize, what: &str) -> Result<usize> {
 /// with scroll type 1).
 const SFETCH_NEXT: u16 = 1;
 
-/// Enables strict protocol mode at connect time, as libsqli's `SQLI_STRICT_PROTOCOL`.
+/// Overrides the strict protocol mode at connect time, as libsqli's `SQLI_STRICT_PROTOCOL`.
 const STRICT_PROTOCOL_ENV: &str = "SQLI_STRICT_PROTOCOL";
+
+/// Strict protocol mode from `SQLI_STRICT_PROTOCOL`: on unless the variable is `0`,
+/// `false`, `no` or `off`. Unlike libsqli, strict is the default: an unknown opcode has a
+/// payload of unknown length, and skipping only its two opcode bytes reads that payload
+/// as further messages (live: `LOTOFILE(..., 'client')` hung on `SQ_FILE`).
+fn strict_protocol_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+fn strict_protocol_from_env() -> bool {
+    strict_protocol_from(std::env::var(STRICT_PROTOCOL_ENV).ok().as_deref())
+}
 /// `SQ_REASSOC`: reassociation notice without payload; libsqli logs and ignores it.
 const SQ_REASSOC: u16 = 86;
 
@@ -696,7 +713,7 @@ impl Connection {
                 isolation_level: None,
                 cursor_holdability: CursorHoldability::CloseAtCommit,
                 trim_trailing_spaces: trim_trailing_spaces_from_env(),
-                strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
+                strict_protocol: strict_protocol_from_env(),
                 eot_wait_ms: eot_wait_ms_from_env(),
                 lo_create_fphandle: 0,
                 lo_create_dbname: Vec::new(),
@@ -742,7 +759,7 @@ impl Connection {
             isolation_level: None,
             cursor_holdability: CursorHoldability::CloseAtCommit,
             trim_trailing_spaces: trim_trailing_spaces_from_env(),
-            strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
+            strict_protocol: strict_protocol_from_env(),
             eot_wait_ms: eot_wait_ms_from_env(),
             lo_create_fphandle: 0,
             lo_create_dbname: Vec::new(),
@@ -787,9 +804,11 @@ impl Connection {
     }
 
     /// Configures strict protocol validation (mirrors `sqli_set_strict_protocol`). When
-    /// enabled, an unknown opcode in a server reply fails the request with
-    /// [`Error::Protocol`]; when disabled (the default unless `SQLI_STRICT_PROTOCOL` is set),
-    /// it is logged and skipped, as in libsqli.
+    /// enabled (the default unless `SQLI_STRICT_PROTOCOL` is `0`, `false`, `no` or `off`),
+    /// an unknown opcode in a server reply fails the request with [`Error::Protocol`] and
+    /// discards the connection, since the rest of the reply can no longer be framed. When
+    /// disabled, it is logged and only its two opcode bytes are skipped, as in libsqli's
+    /// default; a payload behind it is then misread as further messages.
     pub fn set_strict_protocol(&mut self, enabled: bool) {
         self.strict_protocol = enabled;
     }
@@ -1636,10 +1655,14 @@ impl Connection {
                     debug!("dispatch: SQ_REASSOC ignored");
                 }
                 other => {
-                    // libsqli: an unknown opcode is fatal only in strict mode; otherwise it
-                    // is logged and dispatch goes on with the next message.
+                    // The payload length of an unknown opcode is unknown, so in strict mode
+                    // (the default) the stream position is lost and the connection goes.
+                    // Permissive mode skips the opcode alone, as libsqli's default.
                     if self.strict_protocol {
-                        return Err(Error::Protocol(format!("Unhandled opcode: {other}")));
+                        self.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+                        return Err(Error::Protocol(format!(
+                            "unhandled opcode {other} (0x{other:04x}); connection discarded"
+                        )));
                     }
                     warn!("dispatch: unknown opcode {other} (0x{other:04x}) ignored");
                 }
@@ -4996,6 +5019,33 @@ pub(crate) mod protocol_hardening_tests {
 
         let err = turn_with_leading_opcode(true, 500).await.unwrap_err();
         assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    }
+
+    /// In strict mode an unknown opcode also discards the connection: its payload cannot be
+    /// framed, so nothing after it on the wire can be trusted.
+    #[tokio::test]
+    async fn an_unknown_opcode_in_strict_mode_discards_the_connection() {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.set_strict_protocol(true);
+        let mut wire = BytesMut::new();
+        wire.put_u16(98); // SQ_FILE, not handled
+        put_done_and_eot(&mut wire, 1);
+        server_io.write_all(&wire).await.unwrap();
+        let err = conn.dispatch_turn(TurnResult::default()).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+        assert!(conn.is_discarded());
+    }
+
+    #[test]
+    fn strict_protocol_is_the_default() {
+        assert!(strict_protocol_from(None));
+        for on in ["1", "true", "yes", "on", ""] {
+            assert!(strict_protocol_from(Some(on)), "{on:?}");
+        }
+        for off in ["0", "false", "No", " off "] {
+            assert!(!strict_protocol_from(Some(off)), "{off:?}");
+        }
     }
 
     #[tokio::test]
