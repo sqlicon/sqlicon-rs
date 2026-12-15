@@ -79,6 +79,44 @@ async fn snapshot_reports_rows_and_server_diagnostic() {
     assert_eq!(snapshot.rows_affected, Some(2));
 }
 
+/// Every statement that runs as SQ_EXECUTE is cancelable, not only DML (as ESQL/C's
+/// sqlbreak()): DDL, SELECT ... INTO TEMP, UPDATE STATISTICS. Statements returning rows are
+/// refused before anything is sent.
+#[tokio::test]
+async fn non_dml_statements_run_through_the_cancelable_path() {
+    let Some(mut conn) = connect().await else {
+        return;
+    };
+    let statements = [
+        "CREATE TEMP TABLE t_cancel_ddl (id INT) WITH NO LOG",
+        "CREATE INDEX i_cancel_ddl ON t_cancel_ddl (id)",
+        "SELECT tabid FROM systables WHERE tabid < 10 INTO TEMP t_cancel_into WITH NO LOG",
+        "UPDATE STATISTICS FOR TABLE t_cancel_into",
+        "DROP TABLE t_cancel_into",
+        "DROP TABLE t_cancel_ddl",
+    ];
+    for sql in statements {
+        let stmt = conn.prepare(sql).await.unwrap();
+        let snapshot = conn
+            .execute_stmt_cancelable(&stmt, &[], &CancelOperation::new())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(
+            snapshot.outcome,
+            CancelOutcome::Executed,
+            "{sql}: {snapshot:?}"
+        );
+        conn.close_statement(stmt.id()).await.unwrap();
+    }
+    let select = conn.prepare("SELECT tabid FROM systables").await.unwrap();
+    let err = conn
+        .execute_stmt_cancelable(&select, &[], &CancelOperation::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, sqlicon_rs::Error::Unsupported(_)), "{err:?}");
+    assert!(!conn.is_discarded());
+}
+
 #[tokio::test]
 async fn request_interrupts_a_running_insert() {
     let Some(mut conn) = connect().await else {

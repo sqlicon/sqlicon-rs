@@ -55,9 +55,10 @@ Environment (connection operations):
   Fallbacks: INFORMIXSERVER, CLIENT_LOCALE, DB_LOCALE
 
 Ctrl+C:
-  stops a running SELECT after the current row and cancels a running
-  INSERT/UPDATE/DELETE on the server (the REPL then reconnects; session state
-  is lost); other statements finish. Scripts stop with exit code 130.
+  stops a running query after the current row and cancels any other running
+  statement on the server: DML, DDL, UPDATE STATISTICS, ... (the REPL then
+  reconnects; session state is lost). Over onipcstr, which cannot cancel,
+  such statements finish. Scripts stop with exit code 130.
   Pressing Ctrl+C again while a statement runs exits at once.
 "#
     );

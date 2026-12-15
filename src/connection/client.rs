@@ -3245,8 +3245,12 @@ impl Connection {
     /// requester can no longer affect anything.
     ///
     /// Unlike plain [`execute_stmt`](Self::execute_stmt), this:
-    /// - only supports prepared `UPDATE`/`DELETE`/`INSERT` on a TCP connection (never `SELECT`,
-    ///   batches, LOB streaming, or scalar bindings requiring `WHERE CURRENT OF`);
+    /// - runs on a TCP connection only, for every prepared statement that
+    ///   [`execute_stmt`](Self::execute_stmt) runs as `SQ_EXECUTE`, as ESQL/C's `sqlbreak()`
+    ///   allows: DML including `UPDATE`/`DELETE` without `WHERE` (the classic long runners),
+    ///   `SELECT ... INTO TEMP`, DDL, `UPDATE STATISTICS`, procedures without result columns
+    ///   and transaction statements. Statements that return rows
+    ///   ([`PreparedStatement::is_query`]), batches and LOB streaming are refused;
     /// - requires an active transaction when autocommit is off (call [`begin`](Self::begin)
     ///   first);
     /// - **always discards the connection after any cancellation request is actually sent** --
@@ -3275,13 +3279,11 @@ impl Connection {
     ) -> Result<CancelSnapshot> {
         self.ensure_not_discarded()?;
 
-        // UPDATE/DELETE without WHERE report their own types (libsqli rejects those).
-        if !matches!(
-            stmt.statement_type(),
-            STMT_UPDATE | STMT_DELETE | STMT_INSERT | STMT_UPDATE_ALL | STMT_DELETE_ALL
-        ) {
+        // Only cursor statements are refused, as in libsqli's sqli_execute_cancelable: every
+        // other statement type runs as SQ_EXECUTE and can be interrupted.
+        if stmt.is_query() {
             return Err(Error::Unsupported(
-                "cancelable execute only supports prepared UPDATE/DELETE/INSERT".into(),
+                "cancelable execute does not support statements that return rows".into(),
             ));
         }
         if self.in_batch {
@@ -3397,6 +3399,10 @@ impl Connection {
             CancelOutcome::Failed
         };
 
+        if status_ok {
+            // BEGIN/COMMIT/ROLLBACK WORK run here too; keep the state in step like execute_stmt.
+            self.track_transaction_statement(stmt.statement_type());
+        }
         let mut snapshot = operation.finish(outcome, response_unknown, message);
         snapshot.generated_serial = generated_serial;
         snapshot.rows_affected = rows_affected;
@@ -5056,6 +5062,64 @@ pub(crate) mod protocol_hardening_tests {
         let mut conn = make_mock_connection(unused, ConnectParams::default(), true);
         conn.stream = SqliStream::from_tcp_stream(client);
         (conn, server)
+    }
+
+    /// Every statement type `execute_stmt` runs as `SQ_EXECUTE` is accepted (a request made
+    /// before the start ends it unsent); statements that return rows are refused.
+    #[tokio::test]
+    async fn cancelable_execute_accepts_every_statement_executed_without_cursor() {
+        // 3 SELECT INTO TEMP, 4-6 DML, 7/8 WHERE CURRENT OF, 16 CREATE INDEX, 29 ALTER TABLE,
+        // 30 UPDATE STATISTICS, 32/33 DELETE/UPDATE without WHERE, 34-36 transaction
+        // statements, 56 EXECUTE PROCEDURE without results, 138 TRUNCATE.
+        let accepted = [3, 4, 5, 6, 7, 8, 16, 29, 30, 32, 33, 34, 35, 36, 56, 138];
+        let (mut conn, _server) = make_tcp_mock_connection().await;
+        for statement_type in accepted {
+            let stmt = PreparedStatement::new(9, statement_type, 0, Vec::new());
+            let operation = CancelOperation::new();
+            operation.requester().request();
+            let snapshot = conn
+                .execute_stmt_cancelable(&stmt, &[], &operation)
+                .await
+                .unwrap_or_else(|e| panic!("type {statement_type} refused: {e:?}"));
+            assert_eq!(snapshot.outcome, CancelOutcome::NotExecuted);
+        }
+        let column = ColumnInfo::new("x", ColumnType::Int, 2, 4, 0, 0);
+        for stmt in [
+            PreparedStatement::new(9, STMT_SELECT, 0, vec![column.clone()]),
+            PreparedStatement::new(9, STMT_SELECT_RETURNING, 0, vec![column]),
+        ] {
+            let err = conn
+                .execute_stmt_cancelable(&stmt, &[], &CancelOperation::new())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        }
+        assert!(conn.ensure_not_discarded().is_ok());
+    }
+
+    /// A cancelable COMMIT WORK ends the transaction, as execute_stmt does.
+    #[tokio::test]
+    async fn cancelable_commit_work_ends_the_transaction() {
+        use tokio::io::AsyncReadExt;
+        let (mut conn, mut server) = make_tcp_mock_connection().await;
+        conn.in_transaction = true;
+        conn.state = ConnectionState::InTransaction;
+        let stmt = PreparedStatement::new(9, STMT_COMMIT_WORK, 0, Vec::new());
+        let reply = tokio::spawn(async move {
+            let mut request = [0u8; 64];
+            let _ = server.read(&mut request).await.unwrap();
+            let mut wire = BytesMut::new();
+            put_done_and_eot(&mut wire, 0);
+            server.write_all(&wire).await.unwrap();
+            server
+        });
+        let snapshot = conn
+            .execute_stmt_cancelable(&stmt, &[], &CancelOperation::new())
+            .await
+            .unwrap();
+        let _server = reply.await.unwrap();
+        assert_eq!(snapshot.outcome, CancelOutcome::Executed);
+        assert!(!conn.in_transaction());
     }
 
     #[tokio::test]

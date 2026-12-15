@@ -1,4 +1,4 @@
-//! Safe, single-use out-of-band cancellation for prepared DML execution.
+//! Safe, single-use out-of-band cancellation for prepared statements run as `SQ_EXECUTE`.
 //!
 //! Ports `libsqli`'s `sqli_cancel_operation` (`include/libsqli/sqli_cancel.h`,
 //! `src/sqli_cancel_posix.c`) and the cancelable execute wrapper
@@ -9,7 +9,8 @@
 //! an arbitrary SELECT, which `libsqli` explicitly forbids.
 //!
 //! The replacement is scoped to exactly one [`crate::Connection::execute_stmt_cancelable`]
-//! call on a prepared `UPDATE`/`DELETE`/`INSERT`, restricted to TCP connections, and
+//! call on a prepared statement that does not return rows (DML, DDL, `UPDATE STATISTICS`,
+//! procedures without results, ...), restricted to TCP connections, and
 //! unconditionally discards the connection after any urgent-send attempt (successful or not) --
 //! an `MSG_OOB` send can desynchronize the wire even when it "succeeds", so the connection can
 //! never be used again afterwards, matching `libsqli`'s `SQLI_CONN_DISCARDED` semantics.
@@ -309,7 +310,7 @@ impl CancelOperation {
     /// Finalizes the operation with the execution outcome, matching
     /// `sqli_cancel_operation_finish`. `discard` additionally forces the connection discarded
     /// (e.g. an ambiguous transport failure after EXECUTE was sent, where it's unknown whether
-    /// the DML ran).
+    /// the statement ran).
     pub(crate) fn finish(
         &self,
         outcome: CancelOutcome,
