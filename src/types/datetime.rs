@@ -7,7 +7,7 @@ pub const TEMPORAL_WIRE_CAPACITY: usize = 12;
 
 const LAST_YEAR: i32 = 9999;
 const PAIR_BASE: u8 = 100;
-const PAIR_DIGITS: usize = 2;
+const PAIR_DIGITS: u32 = 2;
 const EXPONENT_BIAS: i32 = 64;
 const POSITIVE_FLAG: u8 = 128;
 const ZERO_MARKER: u8 = 128;
@@ -152,9 +152,9 @@ pub fn power10(mut digits: u32) -> u32 {
 }
 
 pub fn decode_range(qualifier: u16, interval: bool) -> Result<WireRange> {
-    let digits = (qualifier >> 8) as u32;
-    let start = ((qualifier >> 4) & 0xF) as u32;
-    let end = (qualifier & 0xF) as u32;
+    let digits = u32::from(qualifier >> 8);
+    let start = u32::from((qualifier >> 4) & 0xF);
+    let end = u32::from(qualifier & 0xF);
 
     if start > WIRE_FRACTION_START
         || (start & 1) != 0
@@ -191,7 +191,9 @@ pub fn decode_range(qualifier: u16, interval: bool) -> Result<WireRange> {
     };
 
     let fractional_digits = if end > WIRE_SECOND {
-        (end - WIRE_SECOND) as u8
+        u8::try_from(end - WIRE_SECOND).map_err(|_| {
+            Error::Protocol(format!("Invalid temporal qualifier: 0x{qualifier:04x}"))
+        })?
     } else {
         0
     };
@@ -205,7 +207,7 @@ pub fn decode_range(qualifier: u16, interval: bool) -> Result<WireRange> {
     let mut exponent = 0;
 
     if start == WIRE_FRACTION_START {
-        if digits != fractional_digits as u32 {
+        if digits != u32::from(fractional_digits) {
             return Err(Error::Protocol("Fractional digits mismatch".into()));
         }
     } else {
@@ -229,12 +231,15 @@ pub fn decode_range(qualifier: u16, interval: bool) -> Result<WireRange> {
             }
         }
         let integral_end = if end > WIRE_SECOND { WIRE_SECOND } else { end };
-        integral_pairs = ((leading_digits + 1) / (PAIR_DIGITS as u32)
-            + (integral_end - start) / (PAIR_DIGITS as u32)) as usize;
-        exponent = (integral_pairs as i32) + (((WIRE_SECOND - integral_end) / (PAIR_DIGITS as u32)) as i32);
+        let pairs = leading_digits.div_ceil(PAIR_DIGITS) + (integral_end - start) / PAIR_DIGITS;
+        integral_pairs = small_count(pairs)?;
+        exponent =
+            i32::try_from(pairs + (WIRE_SECOND - integral_end) / PAIR_DIGITS).map_err(|_| {
+                Error::Protocol(format!("Invalid temporal qualifier: 0x{qualifier:04x}"))
+            })?;
     }
 
-    let fraction_pairs = (((fractional_digits as usize) + 1) / PAIR_DIGITS) as usize;
+    let fraction_pairs = small_count(u32::from(fractional_digits).div_ceil(PAIR_DIGITS))?;
     let width = 1 + integral_pairs + fraction_pairs;
 
     if width > TEMPORAL_WIRE_CAPACITY {
@@ -253,6 +258,28 @@ pub fn decode_range(qualifier: u16, interval: bool) -> Result<WireRange> {
         width,
         exponent,
     })
+}
+
+/// Converts a count derived from a qualifier (at most a few dozen) to `usize`.
+fn small_count(count: u32) -> Result<usize> {
+    usize::try_from(count)
+        .map_err(|_| Error::Protocol(format!("Temporal count {count} exceeds usize")))
+}
+
+/// The error for a payload wider than [`TEMPORAL_WIRE_CAPACITY`] (a hand-built [`WireRange`]).
+fn capacity_error() -> Error {
+    Error::Protocol("Temporal wire size exceeds capacity".into())
+}
+
+/// The lowest base-100 digit of `value`.
+fn low_pair(value: u64) -> Result<u8> {
+    u8::try_from(value % u64::from(PAIR_BASE))
+        .map_err(|_| Error::Protocol("Base-100 digit out of range".into()))
+}
+
+/// Base-100 pairs in the first (leading) field of `range`.
+fn leading_pairs(range: &WireRange) -> Result<usize> {
+    small_count(range.leading_digits.div_ceil(PAIR_DIGITS))
 }
 
 pub fn temporal_wire_size(qualifier: u16, interval: bool) -> Result<usize> {
@@ -283,22 +310,26 @@ fn unpack(bytes: &[u8], range: &WireRange) -> Result<WireFields> {
         });
     }
 
-    let count = bytes.len() - 1;
+    let Some((&head, digits)) = bytes.split_first() else {
+        return Err(Error::Protocol("Empty temporal payload".into()));
+    };
+    let count = digits.len();
     let mut coefficient = [0u8; TEMPORAL_WIRE_CAPACITY];
-    for i in 0..count {
-        if bytes[i + 1] >= PAIR_BASE {
+    let coefficient = coefficient.get_mut(..count).ok_or_else(capacity_error)?;
+    for (slot, &digit) in coefficient.iter_mut().zip(digits) {
+        if digit >= PAIR_BASE {
             return Err(Error::Protocol("Invalid base-100 digit".into()));
         }
-        coefficient[i] = bytes[i + 1];
+        *slot = digit;
     }
 
-    let negative = (bytes[0] & POSITIVE_FLAG) == 0;
+    let negative = (head & POSITIVE_FLAG) == 0;
     if negative {
-        radix_complement(&mut coefficient[..count]);
+        radix_complement(coefficient);
     }
 
-    if coefficient[..count].iter().all(|&b| b == 0) {
-        if bytes[0] == ZERO_MARKER {
+    if coefficient.iter().all(|&b| b == 0) {
+        if head == ZERO_MARKER {
             return Ok(WireFields {
                 is_null: false,
                 negative: false,
@@ -309,60 +340,73 @@ fn unpack(bytes: &[u8], range: &WireRange) -> Result<WireFields> {
         }
     }
 
-    if coefficient[0] == 0 {
+    if coefficient.first() == Some(&0) {
         return Err(Error::Protocol("Unnormalized temporal coefficient".into()));
     }
 
     let exponent = if negative {
-        ((bytes[0] ^ 0x7F) as i32) - EXPONENT_BIAS
+        i32::from(head ^ 0x7F) - EXPONENT_BIAS
     } else {
-        ((bytes[0] & 0x7F) as i32) - EXPONENT_BIAS
+        i32::from(head & 0x7F) - EXPONENT_BIAS
     };
 
     let offset = range.exponent - exponent;
     let mut aligned = [0u8; TEMPORAL_WIRE_CAPACITY];
-    for i in 0..count {
-        let slot = offset + (i as i32);
-        if slot < 0 || slot >= (count as i32) {
-            if coefficient[i] != 0 {
-                return Err(Error::Protocol("Misaligned temporal coefficient".into()));
-            }
-        } else {
-            aligned[slot as usize] = coefficient[i];
+    for (i, &digit) in coefficient.iter().enumerate() {
+        let slot = i32::try_from(i)
+            .ok()
+            .and_then(|i| offset.checked_add(i))
+            .and_then(|slot| usize::try_from(slot).ok())
+            .filter(|&slot| slot < count);
+        if let Some(cell) = slot.and_then(|slot| aligned.get_mut(slot)) {
+            *cell = digit;
+        } else if digit != 0 {
+            return Err(Error::Protocol("Misaligned temporal coefficient".into()));
         }
     }
 
+    let mut pairs = aligned.iter().copied();
+    let mut next_pair = || {
+        pairs
+            .next()
+            .map(u32::from)
+            .ok_or_else(|| Error::Protocol("Temporal fields exceed the payload".into()))
+    };
+
+    let first = range.range.first as usize;
+    let last = (range.range.last as usize).min(TemporalField::Second as usize);
     let mut fields = [0u64; 8];
-    let mut pos = 0;
-    for field_num in (range.range.first as usize)..=(range.range.last as usize).min(TemporalField::Second as usize) {
-        let width = if field_num == (range.range.first as usize) {
-            ((range.leading_digits + 1) / (PAIR_DIGITS as u32)) as usize
+    for (field_num, field) in fields.iter_mut().enumerate().take(last + 1).skip(first) {
+        let width = if field_num == first {
+            leading_pairs(range)?
         } else {
             1
         };
         let mut magnitude: u64 = 0;
         for _ in 0..width {
-            magnitude = magnitude * (PAIR_BASE as u64) + (aligned[pos] as u64);
-            pos += 1;
+            magnitude = magnitude * u64::from(PAIR_BASE) + u64::from(next_pair()?);
         }
-        fields[field_num] = magnitude;
+        *field = magnitude;
     }
 
     let mut fraction: u32 = 0;
     for _ in 0..range.fraction_pairs {
-        fraction = fraction * (PAIR_BASE as u32) + (aligned[pos] as u32);
-        pos += 1;
+        fraction = fraction * u32::from(PAIR_BASE) + next_pair()?;
     }
 
-    if (range.range.fractional_digits & 1) != 0 {
-        if fraction % 10 != 0 {
+    if !range.range.fractional_digits.is_multiple_of(2) {
+        if !fraction.is_multiple_of(10) {
             return Err(Error::Protocol("Nonzero discarded sub-digit in fraction".into()));
         }
         fraction /= 10;
     }
 
-    let nanosecond = fraction * power10(9 - (range.range.fractional_digits as u32));
-    if range.leading_digits != 0 && fields[range.range.first as usize] >= (power10(range.leading_digits) as u64) {
+    let nanosecond = fraction * power10(9 - u32::from(range.range.fractional_digits));
+    if range.leading_digits != 0
+        && fields
+            .get(first)
+            .is_some_and(|&lead| lead >= u64::from(power10(range.leading_digits)))
+    {
         return Err(Error::Protocol("Leading digits magnitude overflow".into()));
     }
 
@@ -375,72 +419,98 @@ fn unpack(bytes: &[u8], range: &WireRange) -> Result<WireFields> {
 }
 
 fn pack(fields: &WireFields, range: &WireRange, bytes: &mut [u8]) -> Result<usize> {
-    if bytes.len() < range.width {
+    let available = bytes.len();
+    let Some(out) = bytes.get_mut(..range.width) else {
         return Err(Error::BufferTooSmall {
             needed: range.width,
-            available: bytes.len(),
+            available,
         });
-    }
+    };
 
     let mut temporary = [0u8; TEMPORAL_WIRE_CAPACITY];
     if !fields.is_null {
+        let first_field = range.range.first as usize;
         if range.leading_digits != 0
-            && fields.fields[range.range.first as usize] >= (power10(range.leading_digits) as u64)
+            && fields
+                .fields
+                .get(first_field)
+                .is_some_and(|&lead| lead >= u64::from(power10(range.leading_digits)))
         {
             return Err(Error::OutOfRange("Leading digits magnitude overflow".into()));
         }
 
-        let factor = power10(9 - (range.range.fractional_digits as u32));
-        if fields.nanosecond % factor != 0 {
+        let factor = power10(9 - u32::from(range.range.fractional_digits));
+        if !fields.nanosecond.is_multiple_of(factor) {
             return Err(Error::Inexact("Conversion would lose fractional precision".into()));
         }
 
         let mut groups = [0u8; TEMPORAL_WIRE_CAPACITY];
         let mut count = 0;
 
-        for field_num in (range.range.first as usize)..=(range.range.last as usize).min(TemporalField::Second as usize) {
-            let width = if field_num == (range.range.first as usize) {
-                ((range.leading_digits + 1) / (PAIR_DIGITS as u32)) as usize
+        let last_field = (range.range.last as usize).min(TemporalField::Second as usize);
+        let integral = fields
+            .fields
+            .iter()
+            .enumerate()
+            .take(last_field + 1)
+            .skip(first_field);
+        for (field_num, &field) in integral {
+            let width = if field_num == first_field {
+                leading_pairs(range)?
             } else {
                 1
             };
-            let mut magnitude = fields.fields[field_num];
-            for i in (0..width).rev() {
-                groups[count + i] = (magnitude % (PAIR_BASE as u64)) as u8;
-                magnitude /= PAIR_BASE as u64;
+            let slots = groups
+                .get_mut(count..count + width)
+                .ok_or_else(capacity_error)?;
+            let mut magnitude = field;
+            for slot in slots.iter_mut().rev() {
+                *slot = low_pair(magnitude)?;
+                magnitude /= u64::from(PAIR_BASE);
             }
             count += width;
         }
 
         let mut fraction = fields.nanosecond / factor;
-        if (range.range.fractional_digits & 1) != 0 {
+        if !range.range.fractional_digits.is_multiple_of(2) {
             fraction *= 10;
         }
-        for i in (0..range.fraction_pairs).rev() {
-            groups[count + i] = (fraction % (PAIR_BASE as u32)) as u8;
-            fraction /= PAIR_BASE as u32;
+        let slots = groups
+            .get_mut(count..count + range.fraction_pairs)
+            .ok_or_else(capacity_error)?;
+        for slot in slots.iter_mut().rev() {
+            *slot = low_pair(u64::from(fraction))?;
+            fraction /= u32::from(PAIR_BASE);
         }
         count += range.fraction_pairs;
 
-        let mut first = 0;
-        while first < count && groups[first] == 0 {
-            first += 1;
-        }
-
-        if first == count {
-            temporary[0] = ZERO_MARKER;
-        } else {
-            let exponent = range.exponent - (first as i32);
-            temporary[0] = POSITIVE_FLAG | (((exponent + EXPONENT_BIAS) as u8) & 0x7F);
-            temporary[1..1 + (count - first)].copy_from_slice(&groups[first..count]);
-            if fields.negative {
-                temporary[0] ^= 0xFF;
-                radix_complement(&mut temporary[1..range.width]);
+        let groups = groups.get(..count).ok_or_else(capacity_error)?;
+        match groups.iter().position(|&group| group != 0) {
+            None => temporary[0] = ZERO_MARKER,
+            Some(first) => {
+                let exponent =
+                    range.exponent - i32::try_from(first).map_err(|_| capacity_error())?;
+                let biased = u8::try_from((exponent + EXPONENT_BIAS) & 0x7F)
+                    .map_err(|_| Error::Protocol("Temporal exponent out of range".into()))?;
+                temporary[0] = POSITIVE_FLAG | biased;
+                let significant = groups.get(first..).ok_or_else(capacity_error)?;
+                temporary
+                    .get_mut(1..=significant.len())
+                    .ok_or_else(capacity_error)?
+                    .copy_from_slice(significant);
+                if fields.negative {
+                    temporary[0] ^= 0xFF;
+                    radix_complement(
+                        temporary
+                            .get_mut(1..range.width)
+                            .ok_or_else(capacity_error)?,
+                    );
+                }
             }
         }
     }
 
-    bytes[..range.width].copy_from_slice(&temporary[..range.width]);
+    out.copy_from_slice(temporary.get(..range.width).ok_or_else(capacity_error)?);
     Ok(range.width)
 }
 
@@ -455,7 +525,13 @@ fn month_days(month: u32, year: i32) -> u32 {
     if month == 2 && (year == 0 || leap_year(year)) {
         29
     } else {
-        DAYS[(month - 1) as usize]
+        // An impossible month has no days, so any day is rejected.
+        usize::try_from(month)
+            .ok()
+            .and_then(|month| month.checked_sub(1))
+            .and_then(|index| DAYS.get(index))
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -473,8 +549,9 @@ fn validate_temporal_fields(fields: &WireFields, range: &TemporalRange, interval
     let first = range.first as u8;
     let last = range.last as u8;
 
-    for field_num in (TemporalField::Year as u8)..=(TemporalField::Second as u8) {
-        let magnitude = fields.fields[field_num as usize];
+    let year_to_second = (TemporalField::Year as u8)..=(TemporalField::Second as u8);
+    let magnitudes = fields.fields.iter().skip(TemporalField::Year as usize);
+    for (field_num, &magnitude) in year_to_second.zip(magnitudes) {
         if field_num < first || field_num > last {
             if magnitude != 0 {
                 return Err(Error::Protocol(format!(
@@ -498,10 +575,8 @@ fn validate_temporal_fields(fields: &WireFields, range: &TemporalRange, interval
             31
         } else if field_num == TemporalField::Hour as u8 {
             23
-        } else if field_num == TemporalField::Minute as u8 {
-            59
         } else {
-            59 // Second
+            59 // Minute, Second
         };
 
         if magnitude < minimum || magnitude > maximum {
@@ -512,11 +587,13 @@ fn validate_temporal_fields(fields: &WireFields, range: &TemporalRange, interval
     }
 
     if !interval {
-        let month = fields.fields[TemporalField::Month as usize];
-        let day = fields.fields[TemporalField::Day as usize];
+        let [_, year, month, day, ..] = fields.fields;
         if month != 0 && day != 0 {
-            let year = fields.fields[TemporalField::Year as usize] as i32;
-            if day > month_days(month as u32, year) as u64 {
+            let year = i32::try_from(year)
+                .map_err(|_| Error::OutOfRange(format!("Year {year} out of range")))?;
+            let month_number = u32::try_from(month)
+                .map_err(|_| Error::OutOfRange(format!("Month {month} out of range")))?;
+            if day > u64::from(month_days(month_number, year)) {
                 return Err(Error::OutOfRange(format!(
                     "Day {day} exceeds days in month {month} for year {year}"
                 )));
@@ -534,8 +611,8 @@ fn validate_temporal_fields(fields: &WireFields, range: &TemporalRange, interval
         if fields.nanosecond >= 1_000_000_000 {
             return Err(Error::OutOfRange("Fractional nanoseconds out of range".into()));
         }
-        let factor = power10(9 - (range.fractional_digits as u32));
-        if fields.nanosecond % factor != 0 {
+        let factor = power10(9 - u32::from(range.fractional_digits));
+        if !fields.nanosecond.is_multiple_of(factor) {
             return Err(Error::Inexact(
                 "Fractional value exceeds qualifier's declared precision".into(),
             ));
@@ -649,19 +726,16 @@ impl DateTime {
         };
         validate_temporal_fields(&wf, &range, false)?;
 
+        let [_, year, month, day, hour, minute, second, _] = fields;
         Ok(Self {
             range,
-            year: i32::try_from(fields[TemporalField::Year as usize])
-                .map_err(|_| Error::OutOfRange("year overflow".into()))?,
-            month: u8::try_from(fields[TemporalField::Month as usize])
-                .map_err(|_| Error::OutOfRange("month overflow".into()))?,
-            day: u8::try_from(fields[TemporalField::Day as usize])
-                .map_err(|_| Error::OutOfRange("day overflow".into()))?,
-            hour: u8::try_from(fields[TemporalField::Hour as usize])
-                .map_err(|_| Error::OutOfRange("hour overflow".into()))?,
-            minute: u8::try_from(fields[TemporalField::Minute as usize])
+            year: i32::try_from(year).map_err(|_| Error::OutOfRange("year overflow".into()))?,
+            month: u8::try_from(month).map_err(|_| Error::OutOfRange("month overflow".into()))?,
+            day: u8::try_from(day).map_err(|_| Error::OutOfRange("day overflow".into()))?,
+            hour: u8::try_from(hour).map_err(|_| Error::OutOfRange("hour overflow".into()))?,
+            minute: u8::try_from(minute)
                 .map_err(|_| Error::OutOfRange("minute overflow".into()))?,
-            second: u8::try_from(fields[TemporalField::Second as usize])
+            second: u8::try_from(second)
                 .map_err(|_| Error::OutOfRange("second overflow".into()))?,
             nanosecond,
             is_null: false,
@@ -879,19 +953,25 @@ pub fn datetime_decode_wire(bytes: &[u8], qualifier: u16) -> Result<DateTime> {
     if fields.negative {
         return Err(Error::Protocol("Negative calendar datetime is not supported".into()));
     }
-    if fields.fields[TemporalField::Year as usize] > LAST_YEAR as u64 {
-        return Err(Error::Protocol("Year exceeds 9999".into()));
-    }
+    let [_, year, month, day, hour, minute, second, _] = fields.fields;
+    let year = i32::try_from(year)
+        .ok()
+        .filter(|&year| year <= LAST_YEAR)
+        .ok_or_else(|| Error::Protocol("Year exceeds 9999".into()))?;
     validate_temporal_fields(&fields, &range.range, false)?;
 
+    // validate_temporal_fields bounds every field below to at most 59.
+    let small = |value: u64| {
+        u8::try_from(value).map_err(|_| Error::Protocol(format!("Field value {value} exceeds u8")))
+    };
     Ok(DateTime {
         range: range.range,
-        year: fields.fields[TemporalField::Year as usize] as i32,
-        month: fields.fields[TemporalField::Month as usize] as u8,
-        day: fields.fields[TemporalField::Day as usize] as u8,
-        hour: fields.fields[TemporalField::Hour as usize] as u8,
-        minute: fields.fields[TemporalField::Minute as usize] as u8,
-        second: fields.fields[TemporalField::Second as usize] as u8,
+        year,
+        month: small(month)?,
+        day: small(day)?,
+        hour: small(hour)?,
+        minute: small(minute)?,
+        second: small(second)?,
         nanosecond: fields.nanosecond,
         is_null: fields.is_null,
     })
@@ -899,13 +979,18 @@ pub fn datetime_decode_wire(bytes: &[u8], qualifier: u16) -> Result<DateTime> {
 
 pub fn datetime_encode_wire(value: &DateTime, qualifier: u16, bytes: &mut [u8]) -> Result<usize> {
     let range = decode_range(qualifier, false)?;
-    let mut fields = [0u64; 8];
-    fields[TemporalField::Year as usize] = value.year as u64;
-    fields[TemporalField::Month as usize] = value.month as u64;
-    fields[TemporalField::Day as usize] = value.day as u64;
-    fields[TemporalField::Hour as usize] = value.hour as u64;
-    fields[TemporalField::Minute as usize] = value.minute as u64;
-    fields[TemporalField::Second as usize] = value.second as u64;
+    let year = u64::try_from(value.year)
+        .map_err(|_| Error::OutOfRange(format!("Year {} is negative", value.year)))?;
+    let fields = [
+        0,
+        year,
+        u64::from(value.month),
+        u64::from(value.day),
+        u64::from(value.hour),
+        u64::from(value.minute),
+        u64::from(value.second),
+        0,
+    ];
 
     let wf = WireFields {
         fields,
@@ -1038,14 +1123,15 @@ impl Interval {
         };
         validate_temporal_fields(&wf, &range, true)?;
 
+        let [_, years, months, days, hours, minutes, seconds, _] = fields;
         Ok(Self {
             range,
-            years: fields[TemporalField::Year as usize],
-            months: fields[TemporalField::Month as usize],
-            days: fields[TemporalField::Day as usize],
-            hours: fields[TemporalField::Hour as usize],
-            minutes: fields[TemporalField::Minute as usize],
-            seconds: fields[TemporalField::Second as usize],
+            years,
+            months,
+            days,
+            hours,
+            minutes,
+            seconds,
             nanosecond,
             negative: wf.negative,
             is_null: false,
@@ -1058,14 +1144,15 @@ pub fn interval_decode_wire(bytes: &[u8], qualifier: u16) -> Result<Interval> {
     let fields = unpack(bytes, &range)?;
     validate_temporal_fields(&fields, &range.range, true)?;
 
+    let [_, years, months, days, hours, minutes, seconds, _] = fields.fields;
     Ok(Interval {
         range: range.range,
-        years: fields.fields[TemporalField::Year as usize],
-        months: fields.fields[TemporalField::Month as usize],
-        days: fields.fields[TemporalField::Day as usize],
-        hours: fields.fields[TemporalField::Hour as usize],
-        minutes: fields.fields[TemporalField::Minute as usize],
-        seconds: fields.fields[TemporalField::Second as usize],
+        years,
+        months,
+        days,
+        hours,
+        minutes,
+        seconds,
         nanosecond: fields.nanosecond,
         negative: fields.negative,
         is_null: fields.is_null,
@@ -1192,13 +1279,16 @@ impl std::fmt::Display for Interval {
 
 pub fn interval_encode_wire(value: &Interval, qualifier: u16, bytes: &mut [u8]) -> Result<usize> {
     let range = decode_range(qualifier, true)?;
-    let mut fields = [0u64; 8];
-    fields[TemporalField::Year as usize] = value.years;
-    fields[TemporalField::Month as usize] = value.months;
-    fields[TemporalField::Day as usize] = value.days;
-    fields[TemporalField::Hour as usize] = value.hours;
-    fields[TemporalField::Minute as usize] = value.minutes;
-    fields[TemporalField::Second as usize] = value.seconds;
+    let fields = [
+        0,
+        value.years,
+        value.months,
+        value.days,
+        value.hours,
+        value.minutes,
+        value.seconds,
+        0,
+    ];
 
     let wf = WireFields {
         fields,
