@@ -193,7 +193,7 @@ impl<T: Into<ParameterValue>> From<Option<T>> for ParameterValue {
 /// returned, so the caller doesn't have to destructure `SblobHandle` by hand.
 impl From<&SblobHandle> for ParameterValue {
     fn from(handle: &SblobHandle) -> Self {
-        Self::Sblob(handle.sblob_type, handle.locator.clone())
+        Self::Sblob(handle.sblob_type(), handle.locator().to_vec())
     }
 }
 
@@ -540,11 +540,7 @@ mod from_impl_tests {
 
     #[test]
     fn sblob_handle_from_impl_reuses_its_type_and_locator() {
-        let handle = SblobHandle {
-            lofd: 1,
-            sblob_type: SblobType::Clob,
-            locator: vec![0xAB, 0xCD],
-        };
+        let handle = SblobHandle::new(1, SblobType::Clob, vec![0xAB, 0xCD]);
         assert_eq!(
             ParameterValue::from(&handle),
             ParameterValue::Sblob(SblobType::Clob, vec![0xAB, 0xCD])

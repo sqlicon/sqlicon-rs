@@ -199,17 +199,52 @@ impl SblobOptions {
     }
 }
 
-/// A created smart large object handle (`sqli_sblob_t`): the server-assigned descriptor
-/// handle (`lofd`) plus the locator bytes usable for binding (`ParameterValue::Sblob`) or
-/// hex rendering. The handle is closed with [`Connection::sblob_close`](crate::Connection::sblob_close).
-#[derive(Debug, Clone)]
+/// A created smart large object (`sqli_sblob_t`): the open descriptor (`lofd`) plus the
+/// locator, usable for binding (`ParameterValue::from(&handle)`) or as hex text. Close the
+/// descriptor with [`Connection::sblob_close_created`](crate::Connection::sblob_close_created)
+/// once written, or discard an unstored object with
+/// [`Connection::sblob_release`](crate::Connection::sblob_release). The handle owns the
+/// descriptor, so it cannot be cloned.
+#[derive(Debug)]
 pub struct SblobHandle {
-    pub lofd: i32,
-    pub sblob_type: SblobType,
-    pub locator: Vec<u8>,
+    lofd: Option<i32>,
+    sblob_type: SblobType,
+    locator: Vec<u8>,
 }
 
 impl SblobHandle {
+    pub(crate) fn new(lofd: i32, sblob_type: SblobType, locator: Vec<u8>) -> Self {
+        Self {
+            lofd: Some(lofd),
+            sblob_type,
+            locator,
+        }
+    }
+
+    /// The open descriptor, or `None` once closed.
+    pub fn lofd(&self) -> Option<i32> {
+        self.lofd
+    }
+
+    /// Whether the descriptor is still open (`sqli_sblob_is_open`).
+    pub fn is_open(&self) -> bool {
+        self.lofd.is_some()
+    }
+
+    /// BLOB or CLOB.
+    pub fn sblob_type(&self) -> SblobType {
+        self.sblob_type
+    }
+
+    /// The raw locator bytes.
+    pub fn locator(&self) -> &[u8] {
+        &self.locator
+    }
+
+    pub(crate) fn take_lofd(&mut self) -> Option<i32> {
+        self.lofd.take()
+    }
+
     /// Locator rendered as the hex string the SQL `ifx_lo_*` functions accept.
     pub fn locator_hex(&self) -> String {
         let mut hex = String::with_capacity(self.locator.len() * 2);

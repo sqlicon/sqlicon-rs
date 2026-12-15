@@ -394,6 +394,8 @@ pub struct Connection {
     in_transaction: bool,
     autocommit: bool,
     in_batch: bool,
+    /// The level last set with `set_isolation_level`; `None` until then.
+    isolation_level: Option<IsolationLevel>,
     cursor_holdability: CursorHoldability,
     trim_trailing_spaces: bool,
     strict_protocol: bool,
@@ -634,6 +636,7 @@ impl Connection {
                 in_transaction: false,
                 autocommit: true,
                 in_batch: false,
+                isolation_level: None,
                 cursor_holdability: CursorHoldability::CloseAtCommit,
                 trim_trailing_spaces: trim_trailing_spaces_from_env(),
                 strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
@@ -679,6 +682,7 @@ impl Connection {
             in_transaction: false,
             autocommit: true,
             in_batch: false,
+            isolation_level: None,
             cursor_holdability: CursorHoldability::CloseAtCommit,
             trim_trailing_spaces: trim_trailing_spaces_from_env(),
             strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
@@ -2914,7 +2918,17 @@ impl Connection {
         };
 
         self.execute(sql).await?;
+        self.isolation_level = Some(level);
         Ok(())
+    }
+
+    /// Returns the isolation level last set with
+    /// [`set_isolation_level`](Self::set_isolation_level), or `None` if it was never set
+    /// on this connection and the server default applies (`sqli_get_isolation_level`, which
+    /// reports COMMITTED READ in that case). A `SET ISOLATION` statement sent as SQL is not
+    /// tracked.
+    pub fn isolation_level(&self) -> Option<IsolationLevel> {
+        self.isolation_level
     }
 
     /// Sets lock wait behavior in seconds (negative for `NOT WAIT`).
@@ -3497,11 +3511,7 @@ impl Connection {
             ));
         }
 
-        Ok(SblobHandle {
-            lofd: created_lofd,
-            sblob_type,
-            locator: created_locator,
-        })
+        Ok(SblobHandle::new(created_lofd, sblob_type, created_locator))
     }
 
     /// Resolves and caches the fastpath routine handle for `informix.ifx_lo_create` via
@@ -3586,22 +3596,29 @@ impl Connection {
         }
         let mode_code = mode as i32;
         let sql = format!("SELECT ifx_lo_open('{locator_hex}'::BLOB, {mode_code}) FROM sysmaster:sysdual");
-        let res = self.query(&sql).await?;
-        if res.rows.is_empty() {
-            return Err(Error::Server {
-                sqlcode: -1,
-                isamcode: 0,
-                sqlstate: "".to_string(),
-                message: "smartblob open query returned no rows".to_string(),
-            });
+        self.sblob_open_query(&sql).await
+    }
+
+    /// Opens a Smart Large Object with a caller-written query whose first column of the
+    /// first row is the descriptor, e.g. `SELECT ifx_lo_open(doc, 4) FROM docs WHERE id = 1`
+    /// (`sqli_sblob_open_query`). This opens a LOB straight from its column, without the
+    /// locator round trip of [`sblob_open`](Self::sblob_open).
+    ///
+    /// # Errors
+    /// Any error of the query; [`Error::Eof`] if it returns no row; [`Error::NullValue`]
+    /// for a NULL descriptor; [`Error::Protocol`] for a negative one; the
+    /// [`get_i32`](crate::Row::get_i32) errors for a column that is not an integer.
+    pub async fn sblob_open_query(&mut self, sql: &str) -> Result<i32> {
+        self.ensure_not_discarded()?;
+        let res = self.query(sql).await?;
+        let row = res.rows.first().ok_or(Error::Eof)?;
+        let lofd = row.get_i32(0)?.ok_or(Error::NullValue)?;
+        if lofd < 0 {
+            return Err(Error::Protocol(format!(
+                "invalid smart-LOB descriptor {lofd} returned by the server"
+            )));
         }
-        let lofd_val: i32 = res.rows[0].get_i32(0)?.ok_or_else(|| Error::Protocol(
-            "smartblob open query returned NULL handle".to_string(),
-        ))?;
-        if lofd_val < 0 {
-            return Err(Error::Protocol("invalid smartblob handle returned by server".to_string()));
-        }
-        Ok(lofd_val)
+        Ok(lofd)
     }
 
     /// Closes an open Smart Large Object descriptor handle.
@@ -3610,6 +3627,51 @@ impl Connection {
         let sql = format!("SELECT ifx_lo_close({lofd}) FROM sysmaster:sysdual");
         let _ = self.query(&sql).await?;
         Ok(())
+    }
+
+    /// Closes the descriptor of a handle from [`sblob_create`](Self::sblob_create); the
+    /// written data then becomes visible through the locator, which stays usable for
+    /// binding. Idempotent: a closed handle is left alone (`sqli_sblob_close_created`).
+    ///
+    /// # Errors
+    /// Any server or I/O error of the close. The handle counts as closed either way, as in
+    /// libsqli, since the descriptor's state is then unknown.
+    pub async fn sblob_close_created(&mut self, handle: &mut SblobHandle) -> Result<()> {
+        match handle.take_lofd() {
+            Some(lofd) => self.sblob_close(lofd).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Drops the creator's reference to a created Smart Large Object (`ifx_lo_release`),
+    /// closing its descriptor first if it is open (`sqli_sblob_release`). An object that no
+    /// row stores is then freed and can no longer be opened; without this it stays in the
+    /// sbspace until the server cleans it up. An object already stored in a column is kept
+    /// by its row and stays readable (verified on Informix 14.10; libsqli documents this
+    /// case as an error).
+    ///
+    /// # Errors
+    /// Any server or I/O error of the close or the release. A failed close does not stop
+    /// the release.
+    pub async fn sblob_release(&mut self, mut handle: SblobHandle) -> Result<()> {
+        self.ensure_not_discarded()?;
+        let closed = self.sblob_close_created(&mut handle).await;
+        // The server has ifx_lo_release only for BLOB (a CLOB cast fails with -674); the
+        // locator layout is the same for both, so libsqli casts every locator to BLOB. The
+        // locator comes from the server and is rendered as hex, so the SQL text cannot be
+        // injected into.
+        let sql = format!(
+            "SELECT ifx_lo_release('{}'::BLOB) FROM sysmaster:sysdual",
+            handle.locator_hex()
+        );
+        let res = self.query(&sql).await?;
+        let status = res.rows.first().map(|row| row.get_i32(0)).transpose()?.flatten();
+        if status != Some(0) {
+            return Err(Error::Protocol(format!(
+                "ifx_lo_release returned {status:?} instead of 0"
+            )));
+        }
+        closed
     }
 
     /// Reads up to `max_bytes` from an open Smart Large Object descriptor using SQ_LODATA (subCom = 0).
@@ -4154,6 +4216,7 @@ pub(crate) mod protocol_hardening_tests {
             in_transaction: false,
             autocommit: true,
             in_batch: false,
+            isolation_level: None,
             cursor_holdability: CursorHoldability::CloseAtCommit,
             trim_trailing_spaces: true,
             strict_protocol: false,

@@ -92,7 +92,7 @@ async fn test_live_sblob_create_write_read() {
         create_flags: 0,
     };
 
-    let handle = match conn.sblob_create(sqlicon_rs::connection::sblob::SblobType::Blob, &options).await {
+    let mut handle = match conn.sblob_create(sqlicon_rs::connection::sblob::SblobType::Blob, &options).await {
         Ok(h) => h,
         Err(e) => {
             eprintln!("Skipping sblob create test: {e}");
@@ -100,27 +100,52 @@ async fn test_live_sblob_create_write_read() {
         }
     };
 
-    assert!(handle.lofd > 0);
-    assert!(!handle.locator.is_empty() && handle.locator.len() <= 72);
+    let lofd = handle.lofd().expect("created handle is open");
+    assert!(lofd > 0 && handle.is_open());
+    assert!(!handle.locator().is_empty() && handle.locator().len() <= 72);
     assert!(!handle.locator_hex().is_empty());
 
     let payload = b"sqlicon-rs fastpath create payload";
-    let written = conn.sblob_write(handle.lofd, payload).await.expect("Write to created BLOB");
+    let written = conn.sblob_write(lofd, payload).await.expect("Write to created BLOB");
     assert_eq!(written, payload.len());
 
     // The write path buffers data in the descriptor, so a read through the same `lofd`
     // reports a zero file size; the bytes become visible through the locator only after the
     // descriptor is closed (verified against a live server).
-    let buffered = conn.sblob_read(handle.lofd, 64).await.expect("Read through open descriptor");
+    let buffered = conn.sblob_read(lofd, 64).await.expect("Read through open descriptor");
     assert!(buffered.is_empty());
 
-    conn.sblob_close(handle.lofd).await.expect("Close created descriptor");
+    conn.sblob_close_created(&mut handle)
+        .await
+        .expect("Close created descriptor");
+    assert!(!handle.is_open() && handle.lofd().is_none());
+    // Closing again is a no-op instead of a second ifx_lo_close.
+    conn.sblob_close_created(&mut handle)
+        .await
+        .expect("Second close is a no-op");
 
     // The locator returned by create must be usable through the SQL path as well.
     let reopened = conn.sblob_open(&handle.locator_hex(), SblobOpenMode::ReadOnly).await.expect("Reopen by locator");
     let via_sql = conn.sblob_read(reopened, 64).await.expect("Read via reopened handle");
     assert_eq!(via_sql, payload);
     conn.sblob_close(reopened).await.expect("Close reopened descriptor");
+
+    // An object that was never stored can be released; afterwards it cannot be opened.
+    let locator = handle.locator_hex();
+    conn.sblob_release(handle)
+        .await
+        .expect("Release unstored object");
+    let gone = conn.sblob_open(&locator, SblobOpenMode::ReadOnly).await;
+    assert!(gone.is_err(), "released object still opens: {gone:?}");
+
+    // Releasing an open handle closes its descriptor first.
+    let open = conn
+        .sblob_create(sqlicon_rs::connection::sblob::SblobType::Clob, &options)
+        .await
+        .expect("Create CLOB");
+    assert!(open.is_open());
+    conn.sblob_release(open).await.expect("Release open CLOB");
+    conn.ping().await.expect("Connection usable after release");
 }
 
 #[tokio::test]
