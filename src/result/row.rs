@@ -398,11 +398,19 @@ impl Row {
         }
     }
 
-    /// Returns the column value as a borrowed `&str` if valid UTF-8, or None if NULL.
+    /// Returns a character column (CHAR, NCHAR, VARCHAR, NVARCHAR, LVARCHAR, or a
+    /// materialized TEXT/BYTE) as a borrowed `&str` with trailing spaces removed, or `None`
+    /// if NULL.
     ///
-    /// For non-UTF-8 database charsets (e.g. CP1252), prefer [`get_string`](Self::get_string)
-    /// which performs full conversion into an owned UTF-8 `String`.
+    /// For non-UTF-8 database charsets (e.g. CP1252), and for DECIMAL, DATE, DATETIME or
+    /// INTERVAL as text, use [`get_string`](Self::get_string).
+    ///
+    /// # Errors
+    /// [`Error::TypeMismatch`] for other column types (their wire bytes are not text),
+    /// [`Error::Protocol`] if the value is not valid UTF-8, [`Error::OutOfRange`] for a bad
+    /// index.
     pub fn get_str(&self, index: usize) -> Result<Option<&str>> {
+        self.require_text_column(index)?;
         let raw = match self.get_raw_column(index)? {
             Some(r) => r,
             None => return Ok(None),
@@ -412,9 +420,34 @@ impl Row {
         Ok(Some(s.trim_end()))
     }
 
-    /// Returns the column value decoded into a Rust UTF-8 `String`, automatically converting
-    /// from the server's character set (CP1252, ISO-8859-*, etc.) according to `DB_LOCALE`.
+    /// Returns the column value as text, or `None` if NULL, like libsqli's
+    /// `sqli_result_get_string_len`: character columns and materialized TEXT/BYTE are decoded
+    /// from the server's character set (`DB_LOCALE`) with trailing spaces removed; DECIMAL,
+    /// MONEY, DATE, DATETIME and INTERVAL are formatted.
+    ///
+    /// # Errors
+    /// [`Error::TypeMismatch`] for other column types (numbers, booleans, smart-LOB
+    /// locators: use the typed getters), decoding errors, [`Error::OutOfRange`] for a bad
+    /// index.
     pub fn get_string(&self, index: usize) -> Result<Option<String>> {
+        let col = self.column_checked(index)?;
+        match col.col_type {
+            ColumnType::Decimal | ColumnType::Money => {
+                return Ok(self.get_decimal(index)?.map(|v| v.to_string()));
+            }
+            ColumnType::Date => return Ok(self.get_date(index)?.map(|v| v.to_string())),
+            ColumnType::DateTime => {
+                // Informix literal form, as libsqli: a space between date and time.
+                let text = self
+                    .get_datetime(index)?
+                    .map(|v| v.to_string().replacen('T', " ", 1));
+                return Ok(text);
+            }
+            ColumnType::Interval => {
+                return Ok(self.get_interval(index)?.map(|v| v.to_string()));
+            }
+            _ => self.require_text_column(index)?,
+        }
         let raw = match self.get_raw_column(index)? {
             Some(r) => r,
             None => return Ok(None),
@@ -422,6 +455,24 @@ impl Row {
 
         let decoded = crate::types::charset::decode_wire_string(raw, self.db_locale.as_deref())?;
         Ok(Some(decoded.trim_end().to_string()))
+    }
+
+    /// Fails with [`Error::TypeMismatch`] unless the column holds character data.
+    fn require_text_column(&self, index: usize) -> Result<()> {
+        let col = self.column_checked(index)?;
+        match col.col_type {
+            ColumnType::Char
+            | ColumnType::NChar
+            | ColumnType::VarChar
+            | ColumnType::NVarChar
+            | ColumnType::LVarChar
+            | ColumnType::Text
+            | ColumnType::Byte => Ok(()),
+            other => Err(Error::TypeMismatch {
+                expected: "character",
+                found: other.name(),
+            }),
+        }
     }
 
     fn column_checked(&self, index: usize) -> Result<&ColumnInfo> {

@@ -136,9 +136,10 @@ async fn test_live_data_types_matrix() {
     assert_eq!(r1.get_str(14).unwrap(), Some("Long variable character test"));
     assert_eq!(r1.get_bool(15).unwrap(), Some(true));
 
-    // BLOB / CLOB: non-null locator string
-    assert!(r1.get_str(16).unwrap().is_some());
-    assert!(r1.get_str(17).unwrap().is_some());
+    // BLOB / CLOB: a non-null binary locator, which is not text
+    assert!(!r1.is_null(16));
+    assert!(!r1.is_null(17));
+    assert!(r1.get_str(16).is_err());
     assert_eq!(r1.column(16).unwrap().col_type, sqlicon_rs::ColumnType::Blob);
     assert_eq!(r1.column(17).unwrap().col_type, sqlicon_rs::ColumnType::Clob);
 
@@ -160,8 +161,8 @@ async fn test_live_data_types_matrix() {
     assert_eq!(r2.get_str(13).unwrap(), None);
     assert_eq!(r2.get_str(14).unwrap(), None);
     assert_eq!(r2.get_bool(15).unwrap(), None);
-    assert_eq!(r2.get_str(16).unwrap(), None);
-    assert_eq!(r2.get_str(17).unwrap(), None);
+    assert!(r2.is_null(16));
+    assert!(r2.is_null(17));
 
     // Verify display representation
     assert_eq!(r2.get_display_value(1).unwrap(), "NULL");
