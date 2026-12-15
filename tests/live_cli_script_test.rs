@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const EXIT_SQL_ERROR: i32 = 1;
 
@@ -14,6 +15,11 @@ fn reachable() -> bool {
 
 /// Runs the binary against `stores_demo` with `script` on stdin or in a file.
 fn run(script: &str, via_file: bool, extra: &[&str]) -> Output {
+    run_env(script, via_file, extra, &[])
+}
+
+/// As [`run`], with extra environment variables.
+fn run_env(script: &str, via_file: bool, extra: &[&str], envs: &[(&str, &str)]) -> Output {
     let host = std::env::var("INFORMIX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     // An empty HOME keeps the user's profiles and history out of the test.
     let home = std::env::temp_dir().join(format!("sqlicon_cli_test_{}", std::process::id()));
@@ -30,12 +36,18 @@ fn run(script: &str, via_file: bool, extra: &[&str]) -> Output {
             "admin",
         ])
         .args(extra)
+        .envs(envs.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut script_file: Option<PathBuf> = None;
     if via_file {
-        let path = home.join(format!("script_{}.sql", script.len()));
+        // Tests run in parallel and may share a script; each run gets its own file.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = home.join(format!(
+            "script_{}.sql",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::write(&path, script).expect("write script");
         cmd.arg("-f").arg(&path);
         script_file = Some(path);
@@ -167,4 +179,37 @@ fn output_routing_once_and_clean_csv() {
     assert!(!text.contains("row(s)"), "{text}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("1 row(s)"));
     assert_eq!(out.status.code(), Some(EXIT_SQL_ERROR));
+}
+
+#[test]
+fn environment_sets_mode_and_bail_and_options_override_it() {
+    if !reachable() {
+        eprintln!("Skipping live CLI script test: server unreachable");
+        return;
+    }
+    let env = [("SQLI_MODE", "csv"), ("SQLI_BAIL", "off")];
+    let out = run_env(FAILING, true, &[], &env);
+    let text = stdout(&out);
+    assert!(
+        text.contains("a\nfirst\n"),
+        "SQLI_MODE=csv not applied: {text}"
+    );
+    assert!(text.contains("third"), "SQLI_BAIL=off not applied: {text}");
+
+    let out = run_env(FAILING, true, &["--mode", "json", "--bail"], &env);
+    let text = stdout(&out);
+    assert!(text.contains("\"a\": \"first\""), "--mode must win: {text}");
+    assert!(!text.contains("third"), "--bail must win: {text}");
+
+    let bad = run_env(
+        "SELECT 1 FROM sysmaster:sysdual;",
+        true,
+        &[],
+        &[("SQLI_BAIL", "maybe")],
+    );
+    assert_eq!(
+        bad.status.code(),
+        Some(3),
+        "invalid SQLI_BAIL is a usage error"
+    );
 }
