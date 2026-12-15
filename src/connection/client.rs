@@ -166,6 +166,9 @@ impl Drop for AbandonOnDrop<'_> {
 /// 0x0017 for an ANSI database.
 const DBOPEN_WARN_ANSI: u16 = 0x0002;
 
+/// Longest wait for the server's reply to `SQ_EXIT` in [`Connection::close`].
+pub const CLOSE_FAREWELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Largest tuple accepted from the server (libsqli `SQLI_MAX_TUPLE_BYTES`).
 const MAX_TUPLE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest DESCRIBE column-name block accepted (libsqli `SQLI_DESCRIPTOR_MAX_BYTES`).
@@ -780,6 +783,45 @@ impl Connection {
     /// Sets the currently active database name in the connection parameters.
     pub fn set_current_database(&mut self, db: String) {
         self.params.database = Some(db);
+    }
+
+    /// Ends the session gracefully: sends `SQ_EXIT`, reads the server's reply (skipping
+    /// `SQ_XACTSTAT` notices) for at most [`CLOSE_FAREWELL_TIMEOUT`], then shuts the socket
+    /// down, which sends TLS `close_notify` on encrypted connections. The server rolls back
+    /// a transaction that is still open.
+    ///
+    /// libsqli's `sqli_close` sends `SQ_DBCLOSE SQ_EXIT`; with a transaction open, Informix
+    /// 14.10 does not answer that at all, so only `SQ_EXIT` is sent, which the server
+    /// answers with `SQ_EXIT` in either case.
+    ///
+    /// A discarded or broken connection skips the farewell and is only shut down. Problems
+    /// during the farewell are logged, since the server may drop the connection right after
+    /// `SQ_EXIT`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if shutting the socket down fails.
+    pub async fn close(mut self) -> Result<()> {
+        if self.is_alive() {
+            let farewell = (Opcode::Exit as u16).to_be_bytes();
+            let exchange = async {
+                self.stream.write_all(&farewell).await?;
+                self.stream.flush().await?;
+                loop {
+                    let op = self.stream.read_u16().await?;
+                    if op == Opcode::Xactstat as u16 {
+                        self.stream.drain(6).await?;
+                        continue;
+                    }
+                    return Ok::<u16, Error>(op);
+                }
+            };
+            match tokio::time::timeout(CLOSE_FAREWELL_TIMEOUT, exchange).await {
+                Ok(Ok(op)) => debug!("close: server ended the session with opcode {op}"),
+                Ok(Err(err)) => debug!("close: farewell failed: {err}"),
+                Err(_) => debug!("close: no farewell from the server in time"),
+            }
+        }
+        self.stream.shutdown().await
     }
 
     /// Checks that the server still answers on this connection with one PREPARE round trip.
@@ -4663,6 +4705,37 @@ pub(crate) mod protocol_hardening_tests {
         let mut probe = [0u8; 2];
         let sent = tokio::time::timeout(limit, server_io.read(&mut probe)).await;
         assert!(sent.is_err(), "a discarded connection wrote to the server");
+    }
+
+    #[tokio::test]
+    async fn close_sends_exit_and_shuts_the_socket_down() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let server = tokio::spawn(async move {
+            let mut exit = [0u8; 2];
+            server_io.read_exact(&mut exit).await.unwrap();
+            server_io.write_all(&exit).await.unwrap(); // SQ_EXIT back
+            let mut rest = Vec::new();
+            server_io.read_to_end(&mut rest).await.unwrap(); // EOF after shutdown
+            (exit, rest)
+        });
+        conn.close().await.unwrap();
+        let (exit, rest) = server.await.unwrap();
+        assert_eq!(exit, [0, Opcode::Exit as u8]);
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_of_a_discarded_connection_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+        conn.close().await.unwrap();
+        let mut rest = Vec::new();
+        server_io.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "sent {rest:?} on a discarded connection");
     }
 
     #[tokio::test]

@@ -156,6 +156,15 @@ async fn flush_stream(stream: &mut InnerStream) -> std::io::Result<()> {
     }
 }
 
+async fn shutdown_stream(stream: &mut InnerStream) -> std::io::Result<()> {
+    match stream {
+        InnerStream::Tcp(s) => s.shutdown().await,
+        InnerStream::Tls(s) => s.shutdown().await,
+        #[cfg(unix)]
+        InnerStream::Unix(s) => s.shutdown().await,
+    }
+}
+
 /// Reads a boolean environment variable the way libsqli's `parse_bool_env` does:
 /// `1`, `true`, `yes` or `on` (case-insensitive) are true, anything else is false.
 pub(crate) fn env_bool(name: &str) -> bool {
@@ -524,6 +533,17 @@ impl SqliStream {
         let limit = self.io_timeout;
         let flushed = bounded(limit, "flush", flush_stream(&mut self.stream)).await;
         self.note_timeout(flushed)
+    }
+
+    /// Shuts the connection down within the I/O budget: TLS sends `close_notify`, TCP and
+    /// Unix sockets close their write side. Also allowed on a poisoned stream.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the shutdown fails or times out.
+    pub async fn shutdown(&mut self) -> Result<()> {
+        let limit = self.io_timeout;
+        let done = bounded(limit, "shutdown", shutdown_stream(&mut self.stream)).await;
+        self.note_timeout(done)
     }
 
     /// Reads an SL-framed packet: reads 6-byte header, then the body of (pdu_size - 6) bytes.
