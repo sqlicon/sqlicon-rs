@@ -8,7 +8,6 @@ use crate::protocol::opcodes::Opcode;
 use crate::protocol::sl_header::SlHeader;
 use bytes::{BufMut, BytesMut};
 use tracing::debug;
-use zeroize::Zeroize;
 
 /// `len` as a 2-byte wire length, or [`Error::OutOfRange`] naming `what`.
 fn wire_len(len: usize, what: &str) -> Result<u16> {
@@ -36,22 +35,32 @@ fn put_nul_terminated(buf: &mut BytesMut, bytes: &[u8], what: &str) -> Result<()
 /// # Errors
 /// Returns [`Error::OutOfRange`] if a field or the frame exceeds its 16-bit wire length.
 pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<BytesMut> {
+    // The body is built with zeros in place of the password, so its growth never frees a
+    // buffer holding the password. The password goes straight into the frame, which is
+    // allocated at its exact final size and never reallocates.
     let mut body = BytesMut::with_capacity(512);
-    let frame = write_conreq_body(&mut body, params, transport).and_then(|()| {
-        let pdu_size = wire_len(SL_HEADER_SIZE + body.len(), "CONREQ frame")?;
-        let sl_header = SlHeader::new(pdu_size, SL_TYPE_CONREQ, SL_PROT_SQLI, 0);
-        let mut frame = BytesMut::with_capacity(usize::from(pdu_size));
-        sl_header.encode(&mut frame);
-        frame.put_slice(&body);
-        Ok(frame)
-    });
-    // `body` holds the password in clear; only the returned frame may keep a copy.
-    body.as_mut().zeroize();
+    let password_at = write_conreq_body(&mut body, params, transport)?;
+    let password = params.password.as_bytes();
+    let pdu_size = wire_len(SL_HEADER_SIZE + body.len(), "CONREQ frame")?;
+    let sl_header = SlHeader::new(pdu_size, SL_TYPE_CONREQ, SL_PROT_SQLI, 0);
+    let mut frame = BytesMut::with_capacity(usize::from(pdu_size));
+    sl_header.encode(&mut frame);
+    frame.put_slice(&body);
+    let start = SL_HEADER_SIZE + password_at;
     frame
+        .get_mut(start..start + password.len())
+        .ok_or_else(|| Error::OutOfRange("CONREQ password field outside the frame".into()))?
+        .copy_from_slice(password);
+    Ok(frame)
 }
 
-/// Writes the ASC-BINARY body of `CONREQ` into `body`.
-fn write_conreq_body(body: &mut BytesMut, params: &ConnectParams, transport: &str) -> Result<()> {
+/// Writes the ASC-BINARY body of `CONREQ` into `body`, with zeros in place of the password
+/// bytes, and returns the offset in `body` where the password belongs.
+fn write_conreq_body(
+    body: &mut BytesMut,
+    params: &ConnectParams,
+    transport: &str,
+) -> Result<usize> {
     // Tag 100: ASC-BINARY wrapper
     body.put_u16(TAG_ASC_BINARY);
 
@@ -88,8 +97,9 @@ fn write_conreq_body(body: &mut BytesMut, params: &ConnectParams, transport: &st
     // Username (len + user + NUL)
     put_nul_terminated(body, params.username.as_bytes(), "username")?;
 
-    // Password (len + pass + NUL)
-    put_nul_terminated(body, params.password.as_bytes(), "password")?;
+    // Password (len + pass + NUL); the caller fills in the bytes.
+    let password_at = body.len() + 2;
+    put_nul_terminated(body, &vec![0; params.password.len()], "password")?;
 
     // Protocol name: 8 bytes, "ol\0\0\0\0\0\0"
     let mut proto_name = [0u8; 8];
@@ -171,7 +181,7 @@ fn write_conreq_body(body: &mut BytesMut, params: &ConnectParams, transport: &st
 
     // Tag 127: End
     body.put_u16(TAG_END);
-    Ok(())
+    Ok(password_at)
 }
 
 /// Helper to get application path for IPC preamble (Tag 0x0074).
@@ -581,6 +591,23 @@ mod tests {
         assert_eq!(header.pdu_size as usize, packet.len());
         assert_eq!(header.sl_type, SL_TYPE_CONREQ);
         assert_eq!(header.sl_attr, SL_PROT_SQLI);
+    }
+
+    /// The password lands right after the username, as `len + bytes + NUL`, in a frame
+    /// allocated at its exact size; a long working directory that grows the body changes
+    /// nothing about that.
+    #[test]
+    fn conreq_carries_the_password_after_the_username() {
+        let params = ConnectParams::new("127.0.0.1", "9088", "ol_informix1210")
+            .credentials("informix", "secret!");
+        let packet = build_conreq_packet(&params, "tlitcp").unwrap();
+        let mut fields = vec![0, 9];
+        fields.extend_from_slice(b"informix\0");
+        fields.extend_from_slice(&[0, 8]);
+        fields.extend_from_slice(b"secret!\0");
+        let matches = packet.windows(fields.len()).filter(|w| *w == fields);
+        assert_eq!(matches.count(), 1);
+        assert_eq!(packet.capacity(), packet.len());
     }
 
     #[test]
