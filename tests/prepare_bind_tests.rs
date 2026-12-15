@@ -25,11 +25,11 @@ fn test_parameter_value_encodings() {
     assert_eq!(&b_big[6..14], &9999999999i64.to_be_bytes());
 
     // 4. Float
-    let p_flt = ParameterValue::Float(3.14159);
+    let p_flt = ParameterValue::Float(1234.5678);
     let mut b_flt = BytesMut::new();
     p_flt.encode_into(&mut b_flt).unwrap();
     assert_eq!(&b_flt[..6], &[0, 3, 0, 0, 0, 0]);
-    assert_eq!(&b_flt[6..14], &3.14159f64.to_be_bytes());
+    assert_eq!(&b_flt[6..14], &1234.5678f64.to_be_bytes());
 
     // 5. String
     let p_str = ParameterValue::String("hello".into());

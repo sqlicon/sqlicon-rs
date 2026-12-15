@@ -66,8 +66,8 @@ async fn test_live_data_types_matrix() {
             567890,
             9876543210,
             123456789012345,
-            3.14,
-            2.718281828,
+            2.5,
+            1.234567891,
             1234.56,
             999.99,
             '2026-10-09',
@@ -106,10 +106,10 @@ async fn test_live_data_types_matrix() {
     assert_eq!(r1.get_i64(4).unwrap(), Some(123456789012345));
 
     let sf = r1.get_f32(5).unwrap().unwrap();
-    assert!((sf - 3.14).abs() < 0.01);
+    assert!((sf - 2.5).abs() < 0.01);
 
     let fl = r1.get_f64(6).unwrap().unwrap();
-    assert!((fl - 2.718281828).abs() < 0.0001);
+    assert!((fl - 1.234567891).abs() < 0.0001);
 
     let dec = r1.get_decimal(7).unwrap().unwrap();
     assert_eq!(dec.to_string(), "1234.56");
