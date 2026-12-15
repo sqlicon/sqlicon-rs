@@ -1,0 +1,6 @@
+# doc/coding_rust.md: in tests, unwrap/expect (and the panics and indexing that come with
+# assertions on known fixtures) are fine. Production code stays under the lints.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
