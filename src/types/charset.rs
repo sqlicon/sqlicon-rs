@@ -57,7 +57,7 @@ static CHARSET_TABLE: &[CharsetEntry] = &[
         canonical_name: "ASCII",
         windows_codepage: 20127,
         gls_csid: 364,
-        encoding: Some(encoding_rs::WINDOWS_1252), // ASCII subset of 1252
+        encoding: Some(encoding_rs::WINDOWS_1252), // only bytes 0x00-0x7F, see `byte_mapping`
         oem_codec: None,
         aliases: &["ASCII", "US-ASCII"],
     },
@@ -73,7 +73,7 @@ static CHARSET_TABLE: &[CharsetEntry] = &[
         canonical_name: "ISO-8859-1",
         windows_codepage: 28591,
         gls_csid: 819,
-        encoding: Some(encoding_rs::WINDOWS_1252), // In WHATWG web spec & encoding_rs, ISO-8859-1 maps to windows-1252
+        encoding: Some(encoding_rs::WINDOWS_1252), // 0x80-0x9F are C1 controls, see `byte_mapping`
         oem_codec: None,
         aliases: &["ISO-8859-1", "ISO8859-1", "8859-1", "LATIN1"],
     },
@@ -121,7 +121,7 @@ static CHARSET_TABLE: &[CharsetEntry] = &[
         canonical_name: "ISO-8859-9",
         windows_codepage: 28599,
         gls_csid: 920,
-        encoding: Some(encoding_rs::WINDOWS_1254), // ISO-8859-9 is superset in windows-1254
+        encoding: Some(encoding_rs::WINDOWS_1254), // 0x80-0x9F are C1 controls, see `byte_mapping`
         oem_codec: None,
         aliases: &["ISO-8859-9", "ISO8859-9", "8859-9"],
     },
@@ -367,41 +367,90 @@ pub fn resolve_locale(locale: &str) -> Option<CharsetSpec> {
     resolve_codeset(token)
 }
 
-/// Decodes database wire bytes into a Rust UTF-8 String based on the database locale.
+/// Locale assumed when none is given: the Informix default `en_US.8859-1`.
+const DEFAULT_CODESET: &str = "8859-1";
+
+/// How a single-byte codeset relates to the `encoding_rs` table its entry names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ByteMapping {
+    /// The table is exact.
+    Table,
+    /// Only bytes 0x00-0x7F exist (ASCII).
+    SevenBit,
+    /// Like the table, except that bytes 0x80-0x9F are the C1 controls U+0080-U+009F:
+    /// `encoding_rs` serves ISO-8859-1 and ISO-8859-9 by windows-1252/1254, which put
+    /// printable characters such as `€` there.
+    C1Controls,
+}
+
+fn byte_mapping(spec: &CharsetSpec) -> ByteMapping {
+    match spec.canonical_name {
+        "ASCII" => ByteMapping::SevenBit,
+        "ISO-8859-1" | "ISO-8859-9" => ByteMapping::C1Controls,
+        _ => ByteMapping::Table,
+    }
+}
+
+/// Resolves `db_locale`, defaulting to the Informix default codeset when it is `None`.
+fn spec_for(db_locale: Option<&str>) -> Result<CharsetSpec> {
+    let resolved = match db_locale {
+        Some(locale) => resolve_locale(locale),
+        None => resolve_codeset(DEFAULT_CODESET),
+    };
+    resolved.ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "Unknown DB_LOCALE codeset in '{}'",
+            db_locale.unwrap_or(DEFAULT_CODESET)
+        ))
+    })
+}
+
+/// Decodes database wire bytes into a UTF-8 string according to `db_locale` (the Informix
+/// default `en_US.8859-1` when `None`). Pure-ASCII input is borrowed without conversion.
 ///
-/// If `db_locale` is UTF-8 (or ASCII), or if decoding is not needed, standard UTF-8 parsing is used.
-/// For single-byte and multibyte charsets (CP1252, ISO-8859-*, etc.), performs conversion.
-///
-/// Returns an error if `db_locale` names a known codeset this build has no codec
-/// for, or if the bytes are invalid for an incomplete single-byte table (e.g.
-/// CP857/CP864) -- libsqli's iconv-backed path fails the same way rather than
-/// silently mislabeling the bytes as UTF-8.
+/// # Errors
+/// [`Error::Protocol`] if the bytes are not valid in the database codeset (libsqli's checked
+/// getters fail the same way instead of substituting U+FFFD), [`Error::InvalidArgument`] if
+/// `db_locale` names an unknown codeset, and [`Error::Protocol`] for a known codeset without
+/// a codec in this build.
 pub fn decode_wire_string<'a>(bytes: &'a [u8], db_locale: Option<&str>) -> Result<Cow<'a, str>> {
-    // Fast path: if valid ASCII, return without conversion
     if bytes.is_ascii() {
         if let Ok(s) = std::str::from_utf8(bytes) {
             return Ok(Cow::Borrowed(s));
         }
     }
-
-    let spec = db_locale.and_then(resolve_locale);
-    match spec {
-        Some(s) => decode_with_spec(bytes, &s),
-        None => {
-            // Default Informix locale en_US.8859-1 or unknown: decode via Windows-1252 / ISO-8859-1
-            let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(bytes);
-            Ok(cow)
-        }
-    }
+    decode_with_spec(bytes, &spec_for(db_locale)?)
 }
 
 fn decode_with_spec<'a>(bytes: &'a [u8], spec: &CharsetSpec) -> Result<Cow<'a, str>> {
+    let invalid = || Error::Protocol(format!("Bytes are not valid {} text", spec.canonical_name));
     if spec.canonical_name == "UTF-8" {
-        return Ok(String::from_utf8_lossy(bytes));
+        return std::str::from_utf8(bytes)
+            .map(Cow::Borrowed)
+            .map_err(|_| invalid());
     }
     if let Some(enc) = spec.encoding {
-        let (cow, _malformed, _has_err) = enc.decode(bytes);
-        return Ok(cow);
+        return match byte_mapping(spec) {
+            ByteMapping::Table => {
+                let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
+                if had_errors { Err(invalid()) } else { Ok(cow) }
+            }
+            ByteMapping::SevenBit => Err(invalid()), // non-ASCII input
+            ByteMapping::C1Controls => bytes
+                .iter()
+                .map(|&b| {
+                    if b < 0xA0 {
+                        Some(char::from(b))
+                    } else {
+                        let byte = [b];
+                        let (cow, had_errors) = enc.decode_without_bom_handling(&byte);
+                        if had_errors { None } else { cow.chars().next() }
+                    }
+                })
+                .collect::<Option<String>>()
+                .map(Cow::Owned)
+                .ok_or_else(invalid),
+        };
     }
     if let Some(codec) = &spec.oem_codec {
         return match codec.decode.decode_string_checked(bytes) {
@@ -418,38 +467,63 @@ fn decode_with_spec<'a>(bytes: &'a [u8], spec: &CharsetSpec) -> Result<Cow<'a, s
     )))
 }
 
-/// Encodes a Rust UTF-8 string into bytes formatted for the database based on `db_locale`.
+/// Encodes a string into the database codeset of `db_locale` (the Informix default
+/// `en_US.8859-1` when `None`). Pure-ASCII input is passed through.
 ///
-/// If `db_locale` is UTF-8 (or unspecified), returns UTF-8 bytes directly.
-/// If `db_locale` is CP1252 / ISO-8859-*, converts characters into database codepage bytes.
-///
-/// Returns an error if `db_locale` names a known codeset this build has no
-/// codec for, or if `s` contains a character the target codeset cannot
-/// represent.
+/// # Errors
+/// [`Error::InvalidArgument`] if `s` contains a character the database codeset cannot
+/// represent (libsqli sends the raw UTF-8 bytes instead; `encoding_rs` would substitute an
+/// HTML numeric reference such as `&#8364;`) or if `db_locale` names an unknown codeset,
+/// and [`Error::Protocol`] for a known codeset without a codec in this build.
 pub fn encode_string_to_db(s: &str, db_locale: Option<&str>) -> Result<Vec<u8>> {
     if s.is_ascii() {
         return Ok(s.as_bytes().to_vec());
     }
-
-    let spec = db_locale.and_then(resolve_locale);
-    match spec {
-        Some(spec) if spec.canonical_name != "UTF-8" => encode_with_spec(s, &spec),
-        _ => Ok(s.as_bytes().to_vec()),
-    }
+    encode_with_spec(s, &spec_for(db_locale)?)
 }
 
 fn encode_with_spec(s: &str, spec: &CharsetSpec) -> Result<Vec<u8>> {
+    let unrepresentable = || {
+        Error::InvalidArgument(format!(
+            "Character not representable in DB_LOCALE codeset '{}'",
+            spec.canonical_name
+        ))
+    };
+    if spec.canonical_name == "UTF-8" {
+        return Ok(s.as_bytes().to_vec());
+    }
     if let Some(enc) = spec.encoding {
-        let (cow, _, _has_err) = enc.encode(s);
-        return Ok(cow.into_owned());
+        return match byte_mapping(spec) {
+            ByteMapping::Table => {
+                let (cow, _, had_errors) = enc.encode(s);
+                if had_errors {
+                    Err(unrepresentable())
+                } else {
+                    Ok(cow.into_owned())
+                }
+            }
+            ByteMapping::SevenBit => Err(unrepresentable()), // non-ASCII input
+            ByteMapping::C1Controls => s
+                .chars()
+                .map(|c| {
+                    if let Ok(b) = u8::try_from(c)
+                        && b < 0xA0
+                    {
+                        return Some(b);
+                    }
+                    let mut utf8 = [0u8; 4];
+                    let (cow, _, had_errors) = enc.encode(c.encode_utf8(&mut utf8));
+                    match *cow {
+                        [b] if !had_errors && b >= 0xA0 => Some(b),
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<u8>>>()
+                .ok_or_else(unrepresentable),
+        };
     }
     if let Some(codec) = &spec.oem_codec {
-        return oem_cp::encode_string_checked(s, codec.encode).ok_or_else(|| {
-            Error::Protocol(format!(
-                "Character not representable in DB_LOCALE codeset '{}'",
-                spec.canonical_name
-            ))
-        });
+        return oem_cp::encode_string_checked(s, codec.encode).ok_or_else(unrepresentable);
     }
     Err(Error::Protocol(format!(
         "No encoder available for DB_LOCALE codeset '{}'",
@@ -460,6 +534,69 @@ fn encode_with_spec(s: &str, spec: &CharsetSpec) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrepresentable_characters_are_rejected_not_rewritten() {
+        // encoding_rs alone would send "&#8364;" for the euro sign.
+        for locale in ["en_US.8859-2", "en_US.8859-1", "en_US.646", "cs_CZ.852"] {
+            assert!(
+                matches!(
+                    encode_string_to_db("5 €", Some(locale)),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{locale}"
+            );
+        }
+        assert_eq!(
+            encode_string_to_db("5 €", Some("de_DE.1252")).unwrap(),
+            b"5 \x80"
+        );
+    }
+
+    #[test]
+    fn invalid_wire_bytes_are_an_error_not_u_fffd() {
+        assert!(decode_wire_string(b"a\xff", Some("en_US.utf8")).is_err());
+        assert!(decode_wire_string(b"a\x82", Some("ja_JP.932")).is_err()); // cut-off lead byte
+        assert!(decode_wire_string(b"a\x80", Some("en_US.646")).is_err());
+        // A UTF-8 BOM is data, not an encoding switch.
+        assert_eq!(
+            decode_wire_string(b"\xef\xbb\xbfx", Some("en_US.utf8")).unwrap(),
+            "\u{feff}x"
+        );
+    }
+
+    #[test]
+    fn iso_8859_1_and_9_keep_c1_controls() {
+        let all: Vec<u8> = (0x80..=0xFF).collect();
+        let latin1 = decode_wire_string(&all, Some("en_US.8859-1")).unwrap();
+        assert!(
+            latin1.chars().map(u32::from).eq(0x80..=0xFF),
+            "Latin-1 is identity"
+        );
+        assert_eq!(
+            encode_string_to_db(&latin1, Some("en_US.8859-1")).unwrap(),
+            all
+        );
+
+        let turkish = decode_wire_string(&all, Some("tr_TR.8859-9")).unwrap();
+        assert!(turkish.starts_with('\u{80}'));
+        assert!(turkish.contains('ğ') && turkish.contains('ş'));
+        assert_eq!(
+            encode_string_to_db(&turkish, Some("tr_TR.8859-9")).unwrap(),
+            all
+        );
+    }
+
+    #[test]
+    fn no_locale_means_the_informix_default_in_both_directions() {
+        assert_eq!(decode_wire_string(b"\xe9", None).unwrap(), "é");
+        assert_eq!(encode_string_to_db("é", None).unwrap(), b"\xe9");
+        assert!(matches!(
+            encode_string_to_db("é", Some("en_US.nonsense")),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(decode_wire_string(b"\xe9", Some("en_US.nonsense")).is_err());
+    }
 
     #[test]
     fn test_resolve_locale_cp1252_variations() {
