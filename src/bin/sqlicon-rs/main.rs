@@ -6,6 +6,9 @@ mod exec;
 mod interrupt;
 mod render;
 mod runtime;
+#[cfg(test)]
+#[path = "../../../tests/support/mod.rs"]
+mod support;
 
 use crate::args::{apply_cli_env, build_connect_params, parse_cli_args, print_help};
 use crate::exec::{StatementBuffer, reconnect, run_item, run_script};
@@ -42,17 +45,16 @@ fn init_logging(cli_level: Option<&str>) {
     };
 
     let filter = tracing_subscriber::EnvFilter::new(directive);
-    if let Ok(log_path) = env::var("SQLI_LOG_FILE") {
-        if !log_path.is_empty() {
-            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-                let _ = tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .with_ansi(false)
-                    .with_writer(std::sync::Mutex::new(file))
-                    .try_init();
-                return;
-            }
-        }
+    if let Ok(log_path) = env::var("SQLI_LOG_FILE")
+        && !log_path.is_empty()
+        && let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path)
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .try_init();
+        return;
     }
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -75,7 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             rt.block_on(async_main())
         })?
         .join()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "main worker thread panicked"))?
+        .map_err(|_| io::Error::other("main worker thread panicked"))?
 }
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

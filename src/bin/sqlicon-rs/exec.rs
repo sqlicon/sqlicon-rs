@@ -376,4 +376,102 @@ mod tests {
         assert_eq!(buffer.push_line(".quit"), [dot(".quit")]);
         assert_eq!(buffer.finish(), None);
     }
+
+    /// A file under the system temp directory, unique per test and process.
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sqlicon-rs-{}-{name}", std::process::id()))
+    }
+
+    fn two_int_select() -> Vec<u8> {
+        use crate::support::{Col, INT, describe, done, eot};
+        [
+            describe(2, 1, &[Col("a", INT, 4), Col("b", INT, 4)]),
+            done(0),
+            eot(),
+        ]
+        .concat()
+    }
+
+    /// Runs `script` against a scripted server answering with `respond`; returns the
+    /// outcome and the client's request groups.
+    async fn run_scripted(
+        rt: &mut ShellRuntime,
+        script: &str,
+        respond: impl FnMut(&[u8]) -> Vec<u8>,
+    ) -> (ScriptOutcome, Vec<Vec<u8>>) {
+        use crate::support::{Protocols, connected};
+        let (mut conn, mut peer, _server) = connected(Protocols::default()).await;
+        let client = async {
+            let outcome = run_script(&mut conn, rt, script).await;
+            drop(conn);
+            outcome
+        };
+        tokio::join!(client, peer.serve(respond))
+    }
+
+    #[tokio::test]
+    async fn script_runs_dot_commands_and_sql_in_order_into_the_output_file() {
+        use crate::support::{cursor_server, int_tuple};
+        let path = temp_path("output.csv");
+        let script = format!(
+            ".mode csv\n.output {}\nSELECT a, b\n  FROM tab1;\n.output stdout\n",
+            path.display()
+        );
+        let mut rt = ShellRuntime::default();
+        let tuples = vec![int_tuple(&[1, 2]), int_tuple(&[3, 4])];
+        let (outcome, _) =
+            run_scripted(&mut rt, &script, cursor_server(two_int_select(), tuples)).await;
+        let written = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!outcome.failed && !outcome.quit && !outcome.interrupted);
+        assert_eq!(written, "a,b\n1,2\n3,4\n");
+        assert!(rt.output.is_none(), ".output stdout closed the file");
+    }
+
+    #[tokio::test]
+    async fn bail_stops_the_script_at_the_first_failing_statement() {
+        use crate::support::{command, count, cursor_server, eot, err, op};
+        for bail in [true, false] {
+            let mut rt = ShellRuntime {
+                bail_on_error: bail,
+                ..ShellRuntime::default()
+            };
+            let mut prepares = 0;
+            let mut select = cursor_server(two_int_select(), Vec::new());
+            let respond = move |request: &[u8]| {
+                if command(request) == op::PREPARE {
+                    prepares += 1;
+                    if prepares == 1 {
+                        return [err(-206, -111, "nosuch"), eot()].concat();
+                    }
+                }
+                select(request)
+            };
+            let script = "SELECT a FROM nosuch;\nSELECT a, b FROM tab1;\n";
+            let (outcome, requests) = run_scripted(&mut rt, script, respond).await;
+            assert!(outcome.failed, "bail={bail}");
+            let expected = if bail { 1 } else { 2 };
+            assert_eq!(count(&requests, op::PREPARE), expected, "bail={bail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_dot_command_counts_as_failed_and_honours_bail() {
+        use crate::support::{command, op};
+        for bail in [true, false] {
+            let mut rt = ShellRuntime {
+                bail_on_error: bail,
+                ..ShellRuntime::default()
+            };
+            let script = ".width 0\nSELECT a, b FROM tab1;\n";
+            let respond = crate::support::cursor_server(two_int_select(), Vec::new());
+            let (outcome, requests) = run_scripted(&mut rt, script, respond).await;
+            assert!(outcome.failed, "bail={bail}");
+            let selects = requests
+                .iter()
+                .filter(|r| command(r) == op::PREPARE)
+                .count();
+            assert_eq!(selects, usize::from(!bail), "bail={bail}");
+        }
+    }
 }

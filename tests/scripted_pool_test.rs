@@ -1,6 +1,7 @@
 //! Pool scenarios from libsqli's `test/test_integration.c`, run against
 //! [`support::ScriptedServer`].
 
+#[cfg(test)]
 mod support;
 
 use sqlicon_rs::{ConnectionPool, Error, PoolOptions};

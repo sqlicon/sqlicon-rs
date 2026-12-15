@@ -33,6 +33,16 @@ pub(crate) fn validate_sql_identifier(ident: &str) -> Result<&str, String> {
     Ok(ident)
 }
 
+/// The name of qualifier unit `code` in `units`, or "UNKNOWN" for a code outside the table
+/// or an unused slot.
+fn qualifier_unit(units: &[&'static str], code: i32) -> &'static str {
+    usize::try_from(code)
+        .ok()
+        .and_then(|i| units.get(i).copied())
+        .filter(|unit| !unit.is_empty())
+        .unwrap_or("UNKNOWN")
+}
+
 pub(crate) fn format_sql_type(coltype: i32, collength: i32) -> String {
     let base = coltype & 0xFF;
     match base {
@@ -83,20 +93,8 @@ pub(crate) fn format_sql_type(coltype: i32, collength: i32) -> String {
                 "FRACTION(4)",
                 "FRACTION(5)",
             ];
-            let hi_unit = if (0..dt_units.len()).contains(&(hi as usize))
-                && !dt_units[hi as usize].is_empty()
-            {
-                dt_units[hi as usize]
-            } else {
-                "UNKNOWN"
-            };
-            let lo_unit = if (0..dt_units.len()).contains(&(lo as usize))
-                && !dt_units[lo as usize].is_empty()
-            {
-                dt_units[lo as usize]
-            } else {
-                "UNKNOWN"
-            };
+            let hi_unit = qualifier_unit(&dt_units, hi);
+            let lo_unit = qualifier_unit(&dt_units, lo);
             format!("DATETIME {hi_unit} TO {lo_unit}")
         }
         11 => "BYTE".into(),
@@ -136,20 +134,8 @@ pub(crate) fn format_sql_type(coltype: i32, collength: i32) -> String {
                 "FRACTION(4)",
                 "FRACTION(5)",
             ];
-            let hi_unit = if (0..iv_units.len()).contains(&(hi as usize))
-                && !iv_units[hi as usize].is_empty()
-            {
-                iv_units[hi as usize]
-            } else {
-                "UNKNOWN"
-            };
-            let lo_unit = if (0..iv_units.len()).contains(&(lo as usize))
-                && !iv_units[lo as usize].is_empty()
-            {
-                iv_units[lo as usize]
-            } else {
-                "UNKNOWN"
-            };
+            let hi_unit = qualifier_unit(&iv_units, hi);
+            let lo_unit = qualifier_unit(&iv_units, lo);
             format!("INTERVAL {hi_unit} TO {lo_unit}")
         }
         15 => format!("NCHAR({collength})"),
@@ -181,43 +167,27 @@ pub(crate) fn format_sql_type(coltype: i32, collength: i32) -> String {
 
 pub(crate) fn parse_csv_line(line: &str) -> Vec<String> {
     let mut fields = Vec::new();
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    let n = chars.len();
-
-    while i < n {
-        if chars[i] == '"' {
-            i += 1;
-            let mut field = String::new();
-            while i < n {
-                if chars[i] == '"' {
-                    if i + 1 < n && chars[i + 1] == '"' {
-                        field.push('"');
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
+    let mut chars = line.chars().peekable();
+    while chars.peek().is_some() {
+        let mut field = String::new();
+        if chars.next_if_eq(&'"').is_some() {
+            // Quoted field: "" is a literal quote, a lone " ends the quoting.
+            while let Some(c) = chars.next() {
+                if c != '"' {
+                    field.push(c);
+                } else if chars.next_if_eq(&'"').is_some() {
+                    field.push('"');
                 } else {
-                    field.push(chars[i]);
-                    i += 1;
+                    break;
                 }
             }
-            fields.push(field);
-            if i < n && chars[i] == ',' {
-                i += 1;
-            }
         } else {
-            let mut field = String::new();
-            while i < n && chars[i] != ',' {
-                field.push(chars[i]);
-                i += 1;
-            }
-            fields.push(field);
-            if i < n && chars[i] == ',' {
-                i += 1;
+            while let Some(c) = chars.next_if(|&c| c != ',') {
+                field.push(c);
             }
         }
+        fields.push(field);
+        chars.next_if_eq(&',');
     }
     fields
 }
@@ -281,7 +251,7 @@ pub(crate) async fn dump_table_inserts(
     writeln!(out, "-- table: {table}")?;
     for row in &res.rows {
         write!(out, "INSERT INTO {table} VALUES (")?;
-        for (i, _) in res.columns.iter().enumerate() {
+        for (i, col) in res.columns.iter().enumerate() {
             if i > 0 {
                 write!(out, ", ")?;
             }
@@ -289,7 +259,6 @@ pub(crate) async fn dump_table_inserts(
                 write!(out, "NULL")?;
             } else {
                 let val = row.get_display_value(i).unwrap_or_default();
-                let col = &res.columns[i];
                 match col.col_type {
                     sqlicon_rs::ColumnType::SmallInt
                     | sqlicon_rs::ColumnType::Int
@@ -313,16 +282,19 @@ pub(crate) async fn dump_table_inserts(
     Ok(())
 }
 
-pub(crate) fn handle_dot_command<'a>(
-    conn: &'a mut Connection,
-    rt: &'a mut ShellRuntime,
-    line: &'a str,
-) -> std::pin::Pin<
+/// The boxed future of [`handle_dot_command`] (boxed because `.read` recurses into it).
+type DotCommandFuture<'a> = std::pin::Pin<
     Box<
         dyn std::future::Future<Output = Result<bool, Box<dyn std::error::Error + Send + Sync>>>
             + 'a,
     >,
-> {
+>;
+
+pub(crate) fn handle_dot_command<'a>(
+    conn: &'a mut Connection,
+    rt: &'a mut ShellRuntime,
+    line: &'a str,
+) -> DotCommandFuture<'a> {
     Box::pin(async move {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
@@ -377,7 +349,9 @@ pub(crate) fn handle_dot_command<'a>(
                             if rt.width_overrides.len() < idx {
                                 rt.width_overrides.resize(idx, 0);
                             }
-                            rt.width_overrides[idx - 1] = w;
+                            if let Some(slot) = rt.width_overrides.get_mut(idx - 1) {
+                                *slot = w;
+                            }
                         } else {
                             dot_error!(rt, "error: .width index must be >= 1");
                         }
@@ -556,7 +530,7 @@ ORDER BY
                                     .get_i32(2)
                                     .ok()
                                     .flatten()
-                                    .or_else(|| row.get_i16(2).ok().flatten().map(|v| v as i32))
+                                    .or_else(|| row.get_i16(2).ok().flatten().map(i32::from))
                                     .or_else(|| {
                                         row.get_display_value(2).ok().and_then(|s| s.parse().ok())
                                     })
@@ -565,7 +539,7 @@ ORDER BY
                                     .get_i32(3)
                                     .ok()
                                     .flatten()
-                                    .or_else(|| row.get_i16(3).ok().flatten().map(|v| v as i32))
+                                    .or_else(|| row.get_i16(3).ok().flatten().map(i32::from))
                                     .or_else(|| {
                                         row.get_display_value(3).ok().and_then(|s| s.parse().ok())
                                     })
@@ -598,16 +572,16 @@ ORDER BY
                             return Ok(false);
                         }
                     };
-                    if tab_res.rows.is_empty() {
+                    let Some(tab_row) = tab_res.rows.first() else {
                         dot_error!(rt, "error: table '{arg}' not found");
                         return Ok(false);
-                    }
-                    let tabid: i32 = tab_res.rows[0]
+                    };
+                    let tabid: i32 = tab_row
                         .get_i32(0)
                         .ok()
                         .flatten()
                         .or_else(|| {
-                            tab_res.rows[0]
+                            tab_row
                                 .get_display_value(0)
                                 .ok()
                                 .and_then(|s| s.parse().ok())
@@ -648,7 +622,7 @@ ORDER BY
                                         .get_i32(p)
                                         .ok()
                                         .flatten()
-                                        .or_else(|| row.get_i16(p).ok().flatten().map(|v| v as i32))
+                                        .or_else(|| row.get_i16(p).ok().flatten().map(i32::from))
                                         .or_else(|| {
                                             row.get_display_value(p)
                                                 .ok()
@@ -662,11 +636,10 @@ ORDER BY
                                             "SELECT colname FROM syscolumns WHERE tabid = {tabid} AND colno = {abs_part}"
                                         );
                                         if let Ok(cres) = conn.query(&col_sql).await
-                                            && !cres.rows.is_empty()
+                                            && let Some(crow) = cres.rows.first()
                                         {
-                                            let cname = cres.rows[0]
-                                                .get_display_value(0)
-                                                .unwrap_or_default();
+                                            let cname =
+                                                crow.get_display_value(0).unwrap_or_default();
                                             let desc = if part < 0 { " DESC" } else { "" };
                                             writeln!(writer, "  {cname}{desc}")?;
                                         }
@@ -913,16 +886,12 @@ ORDER BY
                                         let fields = parse_csv_line(line);
                                         let mut vals = Vec::with_capacity(headers.len());
                                         for i in 0..headers.len() {
-                                            if i < fields.len() {
-                                                let f = &fields[i];
-                                                if f.eq_ignore_ascii_case("null") {
-                                                    vals.push("NULL".to_string());
-                                                } else {
+                                            match fields.get(i) {
+                                                Some(f) if !f.eq_ignore_ascii_case("null") => {
                                                     let escaped = f.replace('\'', "''");
                                                     vals.push(format!("'{escaped}'"));
                                                 }
-                                            } else {
-                                                vals.push("NULL".to_string());
+                                                _ => vals.push("NULL".to_string()),
                                             }
                                         }
                                         let val_list = vals.join(", ");
@@ -1045,5 +1014,38 @@ mod tests {
         ] {
             assert!(!is_simple_sql_identifier(bad), "{bad:?} must be rejected");
         }
+    }
+
+    #[test]
+    fn csv_lines_split_like_libsqli() {
+        let cases: [(&str, &[&str]); 9] = [
+            ("", &[]),
+            ("a,b,c", &["a", "b", "c"]),
+            ("a,,c", &["a", "", "c"]),
+            ("a,", &["a"]),
+            (",a", &["", "a"]),
+            ("\"x,y\",z", &["x,y", "z"]),
+            ("\"say \"\"hi\"\"\",2", &["say \"hi\"", "2"]),
+            ("\"open", &["open"]),
+            ("\"a\"b,c", &["a", "b", "c"]),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(parse_csv_line(line), expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn qualifier_units_outside_the_table_are_unknown() {
+        // Qualifier code: start unit in the high byte, end unit in the low byte.
+        assert_eq!(format_sql_type(10, 4), "DATETIME YEAR TO DAY");
+        assert_eq!(
+            format_sql_type(14, (6 << 8) | 10),
+            "INTERVAL HOUR TO SECOND"
+        );
+        assert_eq!(
+            format_sql_type(10, (1 << 8) | 99),
+            "DATETIME UNKNOWN TO UNKNOWN"
+        );
+        assert_eq!(format_sql_type(10, -1), "DATETIME UNKNOWN TO UNKNOWN");
     }
 }

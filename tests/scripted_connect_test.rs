@@ -1,6 +1,7 @@
 //! Connect and PAM scenarios from libsqli's `test/test_integration.c`, run against
 //! [`support::ScriptedServer`] instead of a real server.
 
+#[cfg(test)]
 mod support;
 
 use sqlicon_rs::{Connection, Error};

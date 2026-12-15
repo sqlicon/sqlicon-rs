@@ -11,13 +11,6 @@
 //! [`GROUP_QUIET`]. (Looking for a closing `SQ_EOT` does not work: a payload word can be 12,
 //! and `SQ_EOT` + `SQ_BEGIN`/`SQ_CMMTWORK` packets start with it instead.)
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
-)]
 #![allow(dead_code)]
 
 use sqlicon_rs::{ConnectParams, Connection};

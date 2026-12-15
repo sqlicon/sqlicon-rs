@@ -8,6 +8,7 @@
     reason = "test helpers; doc/coding_rust.md allows unwrap/expect in tests"
 )]
 
+#[cfg(test)]
 mod support;
 
 use sqlicon_rs::{Error, ParameterValue};
