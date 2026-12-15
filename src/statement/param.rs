@@ -268,10 +268,13 @@ impl ParameterValue {
 
         // Wire type is always the server-declared type here, matching `wire_type =
         // is_legacy_lob ? server_type : par->type` in build_bind_msg -- even for a value
-        // that ultimately encodes an empty/zero-length descriptor below. `server_type` is
-        // guaranteed `Some` here: `is_legacy_lob_override` only returns `true` for
-        // `Some(ColumnType::Byte) | Some(ColumnType::Text)`, checked just above.
-        buf.put_u16(server_type.expect("is_legacy_lob_override guarantees Some") as u16);
+        // that ultimately encodes an empty/zero-length descriptor below.
+        // `is_legacy_lob_override` only returns `true` for `Some(Byte | Text)`, so the
+        // `None` arm below is never taken.
+        let Some(wire_type) = server_type else {
+            return self.encode_into_with_locale(buf, db_locale);
+        };
+        buf.put_u16(wire_type as u16);
 
         match self {
             Self::Null | Self::NullTyped(_) => {
@@ -424,10 +427,7 @@ impl ParameterValue {
                 buf.put_u16(0);
                 buf.put_u16(*qualifier);
                 buf.put_u16(wire_len);
-                buf.put_slice(&out[..len]);
-                if len % 2 != 0 {
-                    buf.put_u8(0);
-                }
+                put_encoded(buf, &out, len)?;
             }
             Self::DateTime(dt, qualifier) => {
                 let mut out = [0u8; 12];
@@ -442,10 +442,7 @@ impl ParameterValue {
                 buf.put_u16(0);
                 buf.put_u16(*qualifier);
                 buf.put_u16(wire_len);
-                buf.put_slice(&out[..len]);
-                if len % 2 != 0 {
-                    buf.put_u8(0);
-                }
+                put_encoded(buf, &out, len)?;
             }
             Self::Interval(it, qualifier) => {
                 let mut out = [0u8; 12];
@@ -460,19 +457,18 @@ impl ParameterValue {
                 buf.put_u16(0);
                 buf.put_u16(*qualifier);
                 buf.put_u16(wire_len);
-                buf.put_slice(&out[..len]);
-                if len % 2 != 0 {
-                    buf.put_u8(0);
-                }
+                put_encoded(buf, &out, len)?;
             }
             Self::Sblob(sblob_type, locator_bytes) => {
                 put_sblob_type(buf, *sblob_type);
                 buf.put_u16(0); // null indicator = 0
                 buf.put_u16(0); // encoded_length = 0
-                let blen = locator_bytes.len() as u32;
+                let blen = u32::try_from(locator_bytes.len()).map_err(|_| {
+                    Error::OutOfRange("SBLOB locator exceeds u32 wire length".into())
+                })?;
                 buf.put_u32(blen);
                 buf.put_slice(locator_bytes);
-                if (4 + blen as usize) % 2 != 0 {
+                if !locator_bytes.len().is_multiple_of(2) {
                     buf.put_u8(0);
                 }
             }
@@ -490,6 +486,21 @@ fn put_null(buf: &mut BytesMut, wire_type: u16) {
 }
 
 /// Writes the smart-LOB type header: type 44, empty owner, type name `blob`/`clob`.
+/// Writes the first `len` bytes of an encoder's output buffer, padded to an even size.
+///
+/// # Errors
+/// Returns [`Error::Protocol`] if the encoder reported more bytes than its buffer holds.
+fn put_encoded(buf: &mut BytesMut, out: &[u8], len: usize) -> Result<()> {
+    let data = out
+        .get(..len)
+        .ok_or_else(|| Error::Protocol("encoder length exceeds its output buffer".into()))?;
+    buf.put_slice(data);
+    if !len.is_multiple_of(2) {
+        buf.put_u8(0);
+    }
+    Ok(())
+}
+
 fn put_sblob_type(buf: &mut BytesMut, sblob_type: SblobType) {
     let tname: &[u8] = match sblob_type {
         SblobType::Blob => b"blob",

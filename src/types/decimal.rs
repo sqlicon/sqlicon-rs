@@ -29,6 +29,23 @@ const POWERS_OF_TEN: [u32; 9] = [
     1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000,
 ];
 
+/// `10^exp` for a digit position inside one limb (`exp` up to [`DECIMAL_LIMB_DIGITS`]).
+fn power_of_ten(exp: usize) -> u32 {
+    POWERS_OF_TEN.get(exp).copied().unwrap_or(DECIMAL_LIMB_BASE)
+}
+
+/// Splits a value below `DECIMAL_LIMB_BASE * 2^32` into its low limb and the carry.
+fn split_limb(value: u64) -> (u32, u64) {
+    let base = u64::from(DECIMAL_LIMB_BASE);
+    // The remainder is below DECIMAL_LIMB_BASE, so it always fits.
+    (u32::try_from(value % base).unwrap_or(0), value / base)
+}
+
+/// A digit count as `i64`, for the exponent and scale arithmetic.
+fn digit_count(count: usize) -> Result<i64> {
+    i64::try_from(count).map_err(|_| Error::OutOfRange("decimal has too many digits".into()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecimalType {
     pub precision: u8,
@@ -100,16 +117,13 @@ impl Decimal {
 
     pub fn from_i64(val: i64, scale: i32) -> Self {
         let negative = val < 0;
-        let mut unsigned_val = if negative {
-            val.unsigned_abs()
-        } else {
-            val as u64
-        };
+        let mut unsigned_val = val.unsigned_abs();
 
         let mut limbs = Vec::new();
         while unsigned_val > 0 {
-            limbs.push((unsigned_val % (DECIMAL_LIMB_BASE as u64)) as u32);
-            unsigned_val /= DECIMAL_LIMB_BASE as u64;
+            let (limb, rest) = split_limb(unsigned_val);
+            limbs.push(limb);
+            unsigned_val = rest;
         }
 
         let is_zero = Self::is_limbs_zero(&limbs);
@@ -175,13 +189,12 @@ impl Decimal {
     }
 
     pub fn digit_at(&self, position: usize) -> u8 {
-        let limb_idx = position / DECIMAL_LIMB_DIGITS;
-        let power_idx = position % DECIMAL_LIMB_DIGITS;
-        if limb_idx >= self.limbs.len() {
-            0
-        } else {
-            ((self.limbs[limb_idx] / POWERS_OF_TEN[power_idx]) % 10) as u8
-        }
+        let Some(&limb) = self.limbs.get(position / DECIMAL_LIMB_DIGITS) else {
+            return 0;
+        };
+        let digit = (limb / power_of_ten(position % DECIMAL_LIMB_DIGITS)) % 10;
+        // A single decimal digit always fits.
+        u8::try_from(digit).unwrap_or(0)
     }
 
     /// Returns `true` if this value is non-null and numerically equal to zero.
@@ -342,7 +355,7 @@ impl Decimal {
             return out;
         }
 
-        let mul = u64::from(POWERS_OF_TEN[rem_digits]);
+        let mul = u64::from(power_of_ten(rem_digits));
         let base = u64::from(DECIMAL_LIMB_BASE);
         let mut carry: u64 = 0;
         for &limb in limbs {
@@ -351,10 +364,10 @@ impl Decimal {
             carry = prod / base;
             out.push(low);
         }
-        if carry > 0 {
-            if let Ok(top) = u32::try_from(carry) {
-                out.push(top);
-            }
+        if carry > 0
+            && let Ok(top) = u32::try_from(carry)
+        {
+            out.push(top);
         }
         out
     }
@@ -362,25 +375,22 @@ impl Decimal {
     fn shift_limbs_right(limbs: &[u32], shift: usize) -> Vec<u32> {
         let whole_limbs = shift / DECIMAL_LIMB_DIGITS;
         let rem_digits = shift % DECIMAL_LIMB_DIGITS;
-        if whole_limbs >= limbs.len() {
+        let Some(slice) = limbs.get(whole_limbs..).filter(|s| !s.is_empty()) else {
             return Vec::new();
-        }
-        let slice = &limbs[whole_limbs..];
+        };
         if rem_digits == 0 {
             return slice.to_vec();
         }
 
-        let div = u64::from(POWERS_OF_TEN[rem_digits]);
-        let mul_carry = u64::from(POWERS_OF_TEN[DECIMAL_LIMB_DIGITS - rem_digits]);
+        let div = u64::from(power_of_ten(rem_digits));
+        let mul_carry = u64::from(power_of_ten(DECIMAL_LIMB_DIGITS - rem_digits));
         let mut out = vec![0u32; slice.len()];
         let mut carry: u64 = 0;
-        for idx in (0..slice.len()).rev() {
-            let val = u64::from(slice[idx]);
+        for (slot, &limb) in out.iter_mut().zip(slice).rev() {
+            let val = u64::from(limb);
             let q = val / div + carry * mul_carry;
             carry = val % div;
-            if let Some(slot) = out.get_mut(idx) {
-                *slot = u32::try_from(q).unwrap_or(0);
-            }
+            *slot = u32::try_from(q).unwrap_or(0);
         }
         out
     }
@@ -453,22 +463,22 @@ impl FromStr for Decimal {
                 text.len()
             )));
         }
-        let bytes = text.as_bytes();
-        let mut pos = 0;
-        let mut negative = false;
-        if bytes[pos] == b'+' || bytes[pos] == b'-' {
-            negative = bytes[pos] == b'-';
-            pos += 1;
-        }
+        let (negative, body) = match text.as_bytes() {
+            [b'-', rest @ ..] => (true, rest),
+            [b'+', rest @ ..] => (false, rest),
+            bytes => (false, bytes),
+        };
+        let (mantissa, exponent_text) = match body.iter().position(|&b| b == b'e' || b == b'E') {
+            Some(at) => (body.get(..at).unwrap_or_default(), body.get(at + 1..)),
+            None => (body, None),
+        };
 
-        let start = pos;
         let mut digits = 0;
         let mut fractional = 0;
         let mut significant_digits = 0;
         let mut point = false;
 
-        while pos < bytes.len() && bytes[pos] != b'e' && bytes[pos] != b'E' {
-            let ch = bytes[pos];
+        for &ch in mantissa {
             if ch == b'.' && !point {
                 point = true;
             } else if ch.is_ascii_digit() {
@@ -480,9 +490,11 @@ impl FromStr for Decimal {
                     fractional += 1;
                 }
             } else {
-                return Err(Error::InvalidArgument(format!("Unexpected character: {}", ch as char)));
+                return Err(Error::InvalidArgument(format!(
+                    "Unexpected character: {}",
+                    char::from(ch)
+                )));
             }
-            pos += 1;
         }
 
         if digits == 0 {
@@ -494,26 +506,24 @@ impl FromStr for Decimal {
             )));
         }
 
-        let mantissa_end = pos;
         let mut exponent: i64 = 0;
-        if pos < bytes.len() {
+        if let Some(exponent_text) = exponent_text {
             // Parse exponent after 'e' or 'E'
-            pos += 1;
-            let mut exp_negative = false;
-            if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
-                exp_negative = bytes[pos] == b'-';
-                pos += 1;
-            }
-            if pos == bytes.len() {
+            let (exp_negative, exp_digits) = match exponent_text {
+                [b'-', rest @ ..] => (true, rest),
+                [b'+', rest @ ..] => (false, rest),
+                rest => (false, rest),
+            };
+            if exp_digits.is_empty() {
                 return Err(Error::InvalidArgument("Missing exponent digits".into()));
             }
-            for &ch in &bytes[pos..] {
+            for &ch in exp_digits {
                 if !ch.is_ascii_digit() {
                     return Err(Error::InvalidArgument("Non-digit in exponent".into()));
                 }
                 exponent = exponent
                     .checked_mul(10)
-                    .and_then(|e| e.checked_add((ch - b'0') as i64))
+                    .and_then(|e| e.checked_add(i64::from(ch - b'0')))
                     .ok_or_else(|| Error::OutOfRange("Exponent overflow".into()))?;
             }
             if exp_negative {
@@ -521,20 +531,19 @@ impl FromStr for Decimal {
             }
         }
 
-        let fractional_i64 = fractional as i64;
-        if exponent < fractional_i64 - (i32::MAX as i64) || exponent > fractional_i64 - (i32::MIN as i64) {
-            return Err(Error::OutOfRange("Decimal scale exceeds i32 range".into()));
-        }
-        let scale = (fractional_i64 - exponent) as i32;
-        let count = (significant_digits + DECIMAL_LIMB_DIGITS - 1) / DECIMAL_LIMB_DIGITS;
+        let scale = digit_count(fractional)?
+            .checked_sub(exponent)
+            .and_then(|scale| i32::try_from(scale).ok())
+            .ok_or_else(|| Error::OutOfRange("Decimal scale exceeds i32 range".into()))?;
+        let count = significant_digits.div_ceil(DECIMAL_LIMB_DIGITS);
         let mut limbs = vec![0u32; count];
 
         let mut offset = 0;
-        for i in (start..mantissa_end).rev() {
-            let ch = bytes[i];
+        for &ch in mantissa.iter().rev() {
             if ch != b'.' && offset < significant_digits {
-                limbs[offset / DECIMAL_LIMB_DIGITS] +=
-                    ((ch - b'0') as u32) * POWERS_OF_TEN[offset % DECIMAL_LIMB_DIGITS];
+                if let Some(limb) = limbs.get_mut(offset / DECIMAL_LIMB_DIGITS) {
+                    *limb += u32::from(ch - b'0') * power_of_ten(offset % DECIMAL_LIMB_DIGITS);
+                }
                 offset += 1;
             }
         }
@@ -556,8 +565,10 @@ impl fmt::Display for Decimal {
             return write!(f, "NULL");
         }
         let digits = self.digits();
-        let exponent = (digits as i64) - 1 - (self.scale as i64);
+        let exponent = i64::try_from(digits).map_err(|_| fmt::Error)? - 1 - i64::from(self.scale);
         let scientific = self.scale < 0 || exponent < -6;
+        // Digits after the decimal point when the value is written without exponent.
+        let point_digits = usize::try_from(self.scale).unwrap_or(0);
 
         if self.negative && !self.is_zero() {
             write!(f, "-")?;
@@ -581,9 +592,9 @@ impl fmt::Display for Decimal {
                 }
             }
             write!(f, "E{:+}", exponent)?;
-        } else if self.scale > 0 && (self.scale as usize) >= digits {
+        } else if point_digits > 0 && point_digits >= digits {
             write!(f, "0.")?;
-            let zeros = (self.scale as usize) - digits;
+            let zeros = point_digits - digits;
             for _ in 0..zeros {
                 write!(f, "0")?;
             }
@@ -592,7 +603,7 @@ impl fmt::Display for Decimal {
             }
         } else {
             for i in 0..digits {
-                if self.scale != 0 && i == digits - (self.scale as usize) {
+                if point_digits != 0 && i == digits - point_digits {
                     write!(f, ".")?;
                 }
                 write!(f, "{}", digit_at(i))?;
@@ -626,7 +637,15 @@ pub fn decimal_encode_wire(
         }
     }
 
-    bytes[..dtype.width].copy_from_slice(&encoded[..dtype.width]);
+    let available = bytes.len();
+    let target = bytes.get_mut(..dtype.width).ok_or(Error::BufferTooSmall {
+        needed: dtype.width,
+        available,
+    })?;
+    let source = encoded
+        .get(..dtype.width)
+        .ok_or_else(|| Error::OutOfRange("decimal width exceeds the wire capacity".into()))?;
+    target.copy_from_slice(source);
     Ok(dtype.width)
 }
 
@@ -638,65 +657,74 @@ fn encode_coefficient(
     let digits = value.digits();
     let zeros = value.trailing_zeros();
     let significant = digits.saturating_sub(zeros);
+    let digits_i64 = digit_count(digits)?;
 
     if dtype.scale == FLOATING_SCALE {
-        if significant > dtype.precision as usize {
+        if significant > usize::from(dtype.precision) {
             return Err(Error::OutOfRange("Significant digits exceed precision".into()));
         }
     } else {
-        let reduction = (value.scale as i64) - (dtype.scale as i64);
-        if reduction > (zeros as i64) {
+        let reduction = i64::from(value.scale) - i64::from(dtype.scale);
+        if reduction > digit_count(zeros)? {
             return Err(Error::Inexact("Conversion would discard nonzero fractional digits".into()));
         }
-        if (digits as i64) - reduction > (dtype.precision as i64) {
+        if digits_i64 - reduction > i64::from(dtype.precision) {
             return Err(Error::OutOfRange("Integral digits exceed precision".into()));
         }
     }
 
-    let integral_digits = (digits as i64) - (value.scale as i64);
+    let pair_digits = digit_count(PAIR_DIGITS)?;
+    let integral_digits = digits_i64 - i64::from(value.scale);
     let exponent = if integral_digits >= 0 {
-        (integral_digits + 1) / (PAIR_DIGITS as i64)
+        (integral_digits + 1) / pair_digits
     } else {
-        integral_digits / (PAIR_DIGITS as i64)
+        integral_digits / pair_digits
     };
 
     if !(EXPONENT_MIN..=EXPONENT_MAX).contains(&exponent) {
         return Err(Error::OutOfRange(format!("Exponent {exponent} outside [-64, 63]")));
     }
 
-    let padding = (exponent * (PAIR_DIGITS as i64) - integral_digits) as usize;
+    // Never negative: the exponent rounds the integral digit count up to whole pairs.
+    let padding = usize::try_from(exponent * pair_digits - integral_digits)
+        .map_err(|_| Error::OutOfRange("Coefficient padding out of range".into()))?;
     let groups = (padding + significant + 1) / PAIR_DIGITS;
     if groups > MAX_COEFFICIENT_GROUPS || groups > dtype.width - 1 {
         return Err(Error::OutOfRange("Coefficient groups exceed capacity".into()));
     }
+    let capacity = || Error::OutOfRange("Coefficient groups exceed capacity".into());
 
     for i in 0..significant {
         let position = i + padding;
         let digit = value.digit_at(digits - 1 - i);
-        let group_idx = 1 + position / PAIR_DIGITS;
-        let add_val = if position % PAIR_DIGITS == 0 {
+        let add_val = if position.is_multiple_of(PAIR_DIGITS) {
             digit * 10
         } else {
             digit
         };
-        encoded[group_idx] += add_val;
+        *encoded
+            .get_mut(1 + position / PAIR_DIGITS)
+            .ok_or_else(capacity)? += add_val;
     }
 
-    encoded[0] = POSITIVE_FLAG | (((exponent as i32) + EXPONENT_BIAS) as u8);
+    // In range: the exponent was checked against [-64, 63] above.
+    let biased = u8::try_from(exponent + i64::from(EXPONENT_BIAS))
+        .map_err(|_| Error::OutOfRange(format!("Exponent {exponent} outside [-64, 63]")))?;
+    encoded[0] = POSITIVE_FLAG | biased;
     if value.negative {
         encoded[0] ^= 0xFF;
-        radix_complement(&mut encoded[1..dtype.width]);
+        radix_complement(encoded.get_mut(1..dtype.width).ok_or_else(capacity)?);
     }
 
     Ok(())
 }
 
 fn append_digit(limbs: &mut [u32; COEFFICIENT_LIMBS], digit: u32) {
-    let mut carry = digit as u64;
+    let mut carry = u64::from(digit);
     for limb in limbs.iter_mut() {
-        let next = (*limb as u64) * 10 + carry;
-        *limb = (next % (DECIMAL_LIMB_BASE as u64)) as u32;
-        carry = next / (DECIMAL_LIMB_BASE as u64);
+        let (low, next_carry) = split_limb(u64::from(*limb) * 10 + carry);
+        *limb = low;
+        carry = next_carry;
     }
 }
 
@@ -715,76 +743,86 @@ pub fn decimal_decode_wire(bytes: &[u8], descriptor: u16) -> Result<Decimal> {
         return Ok(Decimal::null());
     }
 
-    let count = dtype.width - 1;
+    let Some((&head, payload)) = bytes.split_first() else {
+        return Err(Error::Protocol("Empty decimal payload".into()));
+    };
+    let count = payload.len();
     let mut groups = [0u8; DECIMAL_WIRE_CAPACITY];
-    for i in 0..count {
-        if bytes[i + 1] >= PAIR_BASE {
+    for (slot, &group) in groups.iter_mut().zip(payload) {
+        if group >= PAIR_BASE {
             return Err(Error::Protocol("Invalid base-100 digit in decimal".into()));
         }
-        groups[i] = bytes[i + 1];
+        *slot = group;
     }
+    let groups = groups
+        .get_mut(..count)
+        .ok_or_else(|| Error::Protocol("Decimal payload exceeds the wire capacity".into()))?;
 
-    let negative = (bytes[0] & POSITIVE_FLAG) == 0;
+    let negative = (head & POSITIVE_FLAG) == 0;
     if negative {
-        radix_complement(&mut groups[..count]);
+        radix_complement(groups);
     }
 
-    let mut effective_count = count;
-    while effective_count != 0 && groups[effective_count - 1] == 0 {
-        effective_count -= 1;
-    }
+    let effective_count = groups
+        .iter()
+        .rposition(|&g| g != 0)
+        .map_or(0, |last| last + 1);
+    let coefficient = groups.get(..effective_count).unwrap_or_default();
 
-    if effective_count == 0 {
-        if bytes[0] != POSITIVE_FLAG {
+    let (Some(&first_group), Some(&last_group)) = (coefficient.first(), coefficient.last()) else {
+        if head != POSITIVE_FLAG {
             return Err(Error::Protocol("Invalid zero marker in decimal".into()));
         }
         let scale = if dtype.scale == FLOATING_SCALE {
             0
         } else {
-            dtype.scale as i32
+            i32::from(dtype.scale)
         };
         return Ok(Decimal::zero(scale));
-    }
+    };
 
-    if effective_count > MAX_COEFFICIENT_GROUPS || groups[0] == 0 {
+    if effective_count > MAX_COEFFICIENT_GROUPS || first_group == 0 {
         return Err(Error::Protocol("Unnormalized decimal coefficient".into()));
     }
 
     let exponent = if negative {
-        ((bytes[0] ^ 0x7F) as i32) - EXPONENT_BIAS
+        i32::from(head ^ 0x7F) - EXPONENT_BIAS
     } else {
-        ((bytes[0] & 0x7F) as i32) - EXPONENT_BIAS
+        i32::from(head & 0x7F) - EXPONENT_BIAS
     };
 
-    let drop_last_zero = groups[effective_count - 1] % 10 == 0;
-    let first_digit = if groups[0] < 10 { 1 } else { 0 };
+    let drop_last_zero = last_group % 10 == 0;
+    let first_digit = if first_group < 10 { 1 } else { 0 };
     let end_digit = effective_count * PAIR_DIGITS - if drop_last_zero { 1 } else { 0 };
     let digits = end_digit - first_digit;
-    let mut scale = (effective_count * PAIR_DIGITS) as i32
-        - (exponent * (PAIR_DIGITS as i32))
-        - if drop_last_zero { 1 } else { 0 };
+    // At most MAX_COEFFICIENT_GROUPS pairs, checked above.
+    let pair_digits = i32::try_from(effective_count * PAIR_DIGITS)
+        .map_err(|_| Error::Protocol("Unnormalized decimal coefficient".into()))?;
+    let mut scale = pair_digits - exponent * 2 - if drop_last_zero { 1 } else { 0 };
 
-    if digits > dtype.precision as usize {
+    if digits > usize::from(dtype.precision) {
         return Err(Error::Protocol("Decoded digits exceed precision".into()));
     }
 
     let mut extra_zeros = 0;
     if dtype.scale != FLOATING_SCALE {
-        extra_zeros = (dtype.scale as i32) - scale;
-        if extra_zeros < 0 || (extra_zeros as usize) > (dtype.precision as usize) - digits {
-            return Err(Error::Protocol("Scale mismatch in fixed decimal".into()));
-        }
-        scale = dtype.scale as i32;
+        extra_zeros = usize::try_from(i32::from(dtype.scale) - scale)
+            .ok()
+            .filter(|&zeros| zeros <= usize::from(dtype.precision) - digits)
+            .ok_or_else(|| Error::Protocol("Scale mismatch in fixed decimal".into()))?;
+        scale = i32::from(dtype.scale);
     }
 
     let mut limbs = [0u32; COEFFICIENT_LIMBS];
     for i in first_digit..end_digit {
-        let digit = if i % PAIR_DIGITS == 0 {
-            (groups[i / PAIR_DIGITS] / 10) as u32
+        // `i / PAIR_DIGITS` stays below `effective_count`, the coefficient length.
+        let group = coefficient.get(i / PAIR_DIGITS).copied().unwrap_or(0);
+        let digit = if i.is_multiple_of(PAIR_DIGITS) {
+            group / 10
         } else {
-            (groups[i / PAIR_DIGITS] % 10) as u32
+            group % 10
         };
-        append_digit(&mut limbs, digit);
+        append_digit(&mut limbs, u32::from(digit));
     }
     for _ in 0..extra_zeros {
         append_digit(&mut limbs, 0);
@@ -915,7 +953,7 @@ mod tests {
         for descriptor in 0..=u16::MAX {
             let precision = (descriptor >> 8) as u8;
             let scale = (descriptor & 0xFF) as u8;
-            let valid = precision >= 1 && precision <= 32 && (scale <= precision || scale == 255);
+            let valid = (1..=32).contains(&precision) && (scale <= precision || scale == 255);
             match decimal_wire_size(descriptor) {
                 Ok(width) => {
                     assert!(valid);
