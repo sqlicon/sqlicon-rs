@@ -1,6 +1,6 @@
 //! sqlicon-rs - command-line interface and interactive shell for Informix.
 
-use sqlicon_rs::statement::split_sql_statements;
+use sqlicon_rs::statement::{is_blank_sql, split_complete_statements};
 use sqlicon_rs::{
     query, ColumnType, ConnectParams, Connection, Profile, ProfileStore, QueryResult, Row, SslMode,
 };
@@ -109,7 +109,9 @@ Connection/profile options:
       --ssl-verify         Verify TLS server certificate and hostname
       --ssl-ca-file <path> Path to PEM CA bundle for TLS verification
       --mode <fmt>         Initial output mode (aligned|csv|line|json|markdown)
-      --bail               Stop executing script on first SQL error
+      --bail / --no-bail   Stop at the first failing statement or dot command
+                           (default: on for -c, -f and stdin; off in the REPL,
+                           which never stops but applies it to .read files)
       --log-level <lvl>    Diagnostic log level (none|error|warn|info|debug)
 
 Environment (connection operations):
@@ -150,7 +152,8 @@ struct CliArgs {
     ssl_verify_peer: Option<bool>,
     ssl_ca_file: Option<String>,
     mode: Option<OutputMode>,
-    bail: bool,
+    /// `--bail` / `--no-bail`; unset means on for scripts, stdin and `-c`, off in the REPL.
+    bail: Option<bool>,
     log_level: Option<String>,
 }
 
@@ -235,7 +238,8 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 let m = iter.next().ok_or("Missing argument for --mode")?;
                 args.mode = Some(parse_output_mode(&m)?);
             }
-            "--bail" => args.bail = true,
+            "--bail" => args.bail = Some(true),
+            "--no-bail" => args.bail = Some(false),
             "--log-level" => {
                 args.log_level = Some(iter.next().ok_or("Missing argument for --log-level")?);
             }
@@ -447,6 +451,17 @@ struct ShellRuntime {
     width_overrides: Vec<usize>,
     read_depth: usize,
     conn_profile: Option<String>,
+    /// Set by [`dot_error!`] while a dot command runs, so it counts as failed for bail and
+    /// the exit code.
+    dot_failed: bool,
+}
+
+/// Prints a dot-command error to stderr and marks the running command as failed.
+macro_rules! dot_error {
+    ($rt:expr, $($arg:tt)*) => {{
+        eprintln!($($arg)*);
+        $rt.dot_failed = true;
+    }};
 }
 
 impl Default for ShellRuntime {
@@ -462,6 +477,7 @@ impl Default for ShellRuntime {
             width_overrides: Vec::new(),
             read_depth: 0,
             conn_profile: None,
+            dot_failed: false,
         }
     }
 }
@@ -852,35 +868,115 @@ async fn execute_statement(
     Ok(())
 }
 
-async fn execute_script(
-    conn: &mut Connection,
-    rt: &mut ShellRuntime,
-    script: &str,
-) -> Result<(), sqlicon_rs::Error> {
-    let mut sql_buf = String::new();
+/// One unit of shell input: a dot command or a complete SQL statement.
+#[derive(Debug, PartialEq, Eq)]
+enum ScriptItem {
+    Dot(String),
+    Sql(String),
+}
 
-    for line in script.lines() {
-        let trimmed = line.trim();
-        if sql_buf.trim().is_empty() && trimmed.starts_with('.') {
-            let _ = handle_dot_command(conn, rt, trimmed).await;
-            continue;
-        }
-        sql_buf.push_str(line);
-        sql_buf.push('\n');
+/// Collects input lines into statements as libsqli's `execute_stream` does: a line starting
+/// with `.` is a dot command only while no SQL is pending; SQL runs as soon as the lexer
+/// sees its terminating `;` (not one inside a quote, comment or routine body).
+#[derive(Debug, Default)]
+struct StatementBuffer {
+    pending: String,
+}
+
+impl StatementBuffer {
+    /// Whether no SQL is pending (comments alone do not count).
+    fn is_empty(&self) -> bool {
+        is_blank_sql(&self.pending)
     }
 
-    for stmt in split_sql_statements(&sql_buf) {
-        if stmt.starts_with('.') {
-            let _ = handle_dot_command(conn, rt, &stmt).await;
-        } else if let Err(e) = execute_statement(conn, rt, &stmt).await {
-            eprintln!("error: {e}");
-            if rt.bail_on_error {
-                return Err(e);
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Adds one input line (without its newline) and returns the items it completes.
+    fn push_line(&mut self, line: &str) -> Vec<ScriptItem> {
+        let trimmed = line.trim();
+        if self.is_empty() && trimmed.starts_with('.') {
+            self.pending.clear();
+            return vec![ScriptItem::Dot(trimmed.to_string())];
+        }
+        self.pending.push_str(line);
+        self.pending.push('\n');
+        let (statements, rest) = split_complete_statements(&self.pending);
+        self.pending = self.pending.get(rest..).unwrap_or_default().to_string();
+        statements.into_iter().map(ScriptItem::Sql).collect()
+    }
+
+    /// Returns the unterminated SQL left at the end of the input, if any.
+    fn finish(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.pending);
+        let trimmed = rest.trim();
+        (!is_blank_sql(trimmed)).then(|| trimmed.to_string())
+    }
+}
+
+/// Result of running one input item.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ScriptOutcome {
+    /// An item failed (its error was printed).
+    failed: bool,
+    /// `.quit`/`.exit` was given.
+    quit: bool,
+}
+
+/// Runs one dot command or SQL statement and prints its error, if any.
+async fn run_item(conn: &mut Connection, rt: &mut ShellRuntime, item: ScriptItem) -> ScriptOutcome {
+    match item {
+        ScriptItem::Dot(line) => {
+            rt.dot_failed = false;
+            let result = handle_dot_command(conn, rt, &line).await;
+            let failed = std::mem::take(&mut rt.dot_failed);
+            match result {
+                Ok(quit) => ScriptOutcome { failed, quit },
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ScriptOutcome {
+                        failed: true,
+                        quit: false,
+                    }
+                }
+            }
+        }
+        ScriptItem::Sql(sql) => match execute_statement(conn, rt, &sql).await {
+            Ok(()) => ScriptOutcome::default(),
+            Err(e) => {
+                eprintln!("error: {e}");
+                ScriptOutcome {
+                    failed: true,
+                    quit: false,
+                }
+            }
+        },
+    }
+}
+
+/// Runs a script line by line (dot commands and SQL in their order, like libsqli's
+/// `execute_stream`), including unterminated SQL at the end. Stops at `.quit`, and at the
+/// first failure while bail is on (a `.bail` in the script takes effect from there).
+async fn run_script(conn: &mut Connection, rt: &mut ShellRuntime, script: &str) -> ScriptOutcome {
+    let mut buffer = StatementBuffer::default();
+    let mut total = ScriptOutcome::default();
+    let lines = script.lines().map(Some).chain(std::iter::once(None));
+    for line in lines {
+        let items = match line {
+            Some(line) => buffer.push_line(line),
+            None => buffer.finish().map(ScriptItem::Sql).into_iter().collect(),
+        };
+        for item in items {
+            let outcome = run_item(conn, rt, item).await;
+            total.failed |= outcome.failed;
+            if outcome.quit || (outcome.failed && rt.bail_on_error) {
+                total.quit = outcome.quit;
+                return total;
             }
         }
     }
-
-    Ok(())
+    total
 }
 
 fn format_sql_type(coltype: i32, collength: i32) -> String {
@@ -1041,8 +1137,11 @@ fn is_simple_sql_identifier(ident: &str) -> bool {
 }
 
 /// Prints the libsqli diagnostic for a non-simple identifier argument of `.{cmd}`.
-fn report_invalid_identifier(cmd: &str) {
-    eprintln!("error: .{cmd} expects simple identifier [A-Za-z_][A-Za-z0-9_]*");
+fn report_invalid_identifier(rt: &mut ShellRuntime, cmd: &str) {
+    dot_error!(
+        rt,
+        "error: .{cmd} expects simple identifier [A-Za-z_][A-Za-z0-9_]*"
+    );
 }
 
 /// Returns whether database `db` uses transaction logging. Lookup failures count as
@@ -1158,7 +1257,7 @@ fn handle_dot_command<'a>(
                 "line" => rt.mode = OutputMode::Line,
                 "json" => rt.mode = OutputMode::Json,
                 "markdown" | "md" => rt.mode = OutputMode::Markdown,
-                _ => eprintln!("error: .mode expects aligned|csv|line|json|markdown"),
+                _ => dot_error!(rt, "error: .mode expects aligned|csv|line|json|markdown"),
             }
         }
         ".width" => {
@@ -1175,10 +1274,10 @@ fn handle_dot_command<'a>(
                         }
                         rt.width_overrides[idx - 1] = w;
                     } else {
-                        eprintln!("error: .width index must be >= 1");
+                        dot_error!(rt, "error: .width index must be >= 1");
                     }
                 } else {
-                    eprintln!("error: .width expects 'IDX WIDTH' or 'off'");
+                    dot_error!(rt, "error: .width expects 'IDX WIDTH' or 'off'");
                 }
             }
         }
@@ -1186,21 +1285,21 @@ fn handle_dot_command<'a>(
             match arg.to_lowercase().as_str() {
                 "on" => rt.headers = true,
                 "off" => rt.headers = false,
-                _ => eprintln!("error: .headers expects on|off"),
+                _ => dot_error!(rt, "error: .headers expects on|off"),
             }
         }
         ".bail" => {
             match arg.to_lowercase().as_str() {
                 "on" => rt.bail_on_error = true,
                 "off" => rt.bail_on_error = false,
-                _ => eprintln!("error: .bail expects on|off"),
+                _ => dot_error!(rt, "error: .bail expects on|off"),
             }
         }
         ".timer" => {
             match arg.to_lowercase().as_str() {
                 "on" => rt.timer_on = true,
                 "off" => rt.timer_on = false,
-                _ => eprintln!("error: .timer expects on|off"),
+                _ => dot_error!(rt, "error: .timer expects on|off"),
             }
         }
         ".nullvalue" => {
@@ -1215,24 +1314,26 @@ fn handle_dot_command<'a>(
         }
         ".once" => {
             if arg.is_empty() {
-                eprintln!("error: .once requires a file path");
+                dot_error!(rt, "error: .once requires a file path");
             } else {
                 rt.once_path = Some(arg.to_string());
             }
         }
         ".read" => {
             if arg.is_empty() {
-                eprintln!("error: .read requires a file path");
+                dot_error!(rt, "error: .read requires a file path");
             } else if rt.read_depth >= 8 {
-                eprintln!("error: .read nesting limit reached");
+                dot_error!(rt, "error: .read nesting limit reached");
             } else {
                 match fs::read_to_string(arg) {
                     Ok(content) => {
                         rt.read_depth += 1;
-                        let _ = Box::pin(execute_script(conn, rt, &content)).await;
+                        let outcome = run_script(conn, rt, &content).await;
                         rt.read_depth -= 1;
+                        // A `.quit` in the file ends only that file, as in libsqli.
+                        rt.dot_failed = outcome.failed;
                     }
-                    Err(e) => eprintln!("error: cannot open script file '{arg}': {e}"),
+                    Err(e) => dot_error!(rt, "error: cannot open script file '{arg}': {e}"),
                 }
             }
         }
@@ -1244,7 +1345,7 @@ fn handle_dot_command<'a>(
                 "off" => {
                     let _ = conn.execute("SET EXPLAIN OFF").await;
                 }
-                _ => eprintln!("error: .explain expects on|off"),
+                _ => dot_error!(rt, "error: .explain expects on|off"),
             }
         }
         ".use" => {
@@ -1256,17 +1357,17 @@ fn handle_dot_command<'a>(
                             conn.set_current_database(db_ident.to_string());
                             println!("Active database switched to: {db_ident}");
                         }
-                        Err(e) => eprintln!("error: {e}"),
+                        Err(e) => dot_error!(rt, "error: {e}"),
                     }
                 }
-                Err(e) => eprintln!("error: .use: {e}"),
+                Err(e) => dot_error!(rt, "error: .use: {e}"),
             }
         }
         ".status" => {
             let mut writer = match rt.get_writer() {
                 Ok(w) => w,
                 Err(e) => {
-                    eprintln!("error: output writer: {e}");
+                    dot_error!(rt, "error: output writer: {e}");
                     return Ok(false);
                 }
             };
@@ -1289,7 +1390,7 @@ fn handle_dot_command<'a>(
         }
         ".schema" => {
             if arg.is_empty() {
-                eprintln!("error: .schema requires table name");
+                dot_error!(rt, "error: .schema requires table name");
             } else {
                 const SCHEMA_SQL: &str = r"
 SELECT
@@ -1311,7 +1412,7 @@ ORDER BY
                         let mut writer = match rt.get_writer() {
                             Ok(w) => w,
                             Err(e) => {
-                                eprintln!("error: output writer: {e}");
+                                dot_error!(rt, "error: output writer: {e}");
                                 return Ok(false);
                             }
                         };
@@ -1332,25 +1433,25 @@ ORDER BY
                             writeln!(writer, "{:<20} {:<30} {}", colname, type_str, if is_nullable { "YES" } else { "NO" })?;
                         }
                     }
-                    Ok(_) => eprintln!("error: table '{arg}' not found"),
-                    Err(e) => eprintln!("error: {e}"),
+                    Ok(_) => dot_error!(rt, "error: table '{arg}' not found"),
+                    Err(e) => dot_error!(rt, "error: {e}"),
                 }
             }
         }
         ".indexes" => {
             if arg.is_empty() {
-                eprintln!("error: .indexes requires table name");
+                dot_error!(rt, "error: .indexes requires table name");
             } else {
                 const TABID_SQL: &str = "SELECT tabid FROM systables WHERE tabname = ?";
                 let tab_res = match query(TABID_SQL).bind(arg).fetch_all(conn).await {
                     Ok(r) => r,
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        dot_error!(rt, "error: {e}");
                         return Ok(false);
                     }
                 };
                 if tab_res.rows.is_empty() {
-                    eprintln!("error: table '{arg}' not found");
+                    dot_error!(rt, "error: table '{arg}' not found");
                     return Ok(false);
                 }
                 let tabid: i32 = tab_res.rows[0].get_i32(0).ok().flatten()
@@ -1377,7 +1478,7 @@ ORDER BY
                         let mut writer = match rt.get_writer() {
                             Ok(w) => w,
                             Err(e) => {
-                                eprintln!("error: output writer: {e}");
+                                dot_error!(rt, "error: output writer: {e}");
                                 return Ok(false);
                             }
                         };
@@ -1405,7 +1506,7 @@ ORDER BY
                             writeln!(writer)?;
                         }
                     }
-                    Err(e) => eprintln!("error: {e}"),
+                    Err(e) => dot_error!(rt, "error: {e}"),
                 }
             }
         }
@@ -1445,7 +1546,7 @@ ORDER BY
             } else if is_simple_sql_identifier(view) {
                 query(ONE_VIEW_SQL).bind(view).fetch_all(conn).await
             } else {
-                report_invalid_identifier("views");
+                report_invalid_identifier(rt, "views");
                 return Ok(false);
             };
 
@@ -1454,7 +1555,7 @@ ORDER BY
                     let mut writer = match rt.get_writer() {
                         Ok(w) => w,
                         Err(e) => {
-                            eprintln!("error: output writer: {e}");
+                            dot_error!(rt, "error: output writer: {e}");
                             return Ok(false);
                         }
                     };
@@ -1484,15 +1585,15 @@ ORDER BY
                         writeln!(writer, "\n{view_body}")?;
                     }
                 }
-                Err(e) => eprintln!("error: {e}"),
+                Err(e) => dot_error!(rt, "error: {e}"),
             }
         }
         ".constraints" => {
             let table = arg.split_whitespace().next().unwrap_or("");
             if table.is_empty() {
-                eprintln!("error: .constraints requires table name");
+                dot_error!(rt, "error: .constraints requires table name");
             } else if !is_simple_sql_identifier(table) {
-                report_invalid_identifier("constraints");
+                report_invalid_identifier(rt, "constraints");
             } else {
                 const CONSTRAINTS_SQL: &str = r"
 SELECT
@@ -1526,26 +1627,26 @@ ORDER BY
                         let mut writer = match rt.get_writer() {
                             Ok(w) => w,
                             Err(e) => {
-                                eprintln!("error: output writer: {e}");
+                                dot_error!(rt, "error: output writer: {e}");
                                 return Ok(false);
                             }
                         };
                         let _ = render_result(&mut *writer, rt, &res);
                     }
-                    Err(e) => eprintln!("error: {e}"),
+                    Err(e) => dot_error!(rt, "error: {e}"),
                 }
             }
         }
         ".dump" => {
             let dump_table = arg.split_whitespace().next().unwrap_or("");
             if !dump_table.is_empty() && !is_simple_sql_identifier(dump_table) {
-                report_invalid_identifier("dump");
+                report_invalid_identifier(rt, "dump");
                 return Ok(false);
             }
             let mut writer = match rt.get_writer() {
                 Ok(w) => w,
                 Err(e) => {
-                    eprintln!("error: output writer: {e}");
+                    dot_error!(rt, "error: output writer: {e}");
                     return Ok(false);
                 }
             };
@@ -1558,7 +1659,7 @@ ORDER BY
                     writeln!(writer, "BEGIN WORK;")?;
                 }
                 if let Err(e) = dump_table_inserts(conn, &mut *writer, dump_table).await {
-                    eprintln!("error: .dump failed: {e}");
+                    dot_error!(rt, "error: .dump failed: {e}");
                     if has_logging {
                         writeln!(writer, "ROLLBACK WORK;")?;
                     }
@@ -1577,7 +1678,7 @@ ORDER BY
                         for r in &t_res.rows {
                             let tname = r.get_display_value(0).unwrap_or_default();
                             if let Err(e) = dump_table_inserts(conn, &mut *writer, &tname).await {
-                                eprintln!("error: .dump table '{tname}' failed: {e}");
+                                dot_error!(rt, "error: .dump table '{tname}' failed: {e}");
                                 success = false;
                                 break;
                             }
@@ -1590,7 +1691,7 @@ ORDER BY
                             }
                         }
                     }
-                    Err(e) => eprintln!("error: {e}"),
+                    Err(e) => dot_error!(rt, "error: {e}"),
                 }
             }
         }
@@ -1600,11 +1701,11 @@ ORDER BY
             let table_name = tokens.next().unwrap_or("");
 
             if file_path.is_empty() || table_name.is_empty() {
-                eprintln!("usage: .import <file.csv> <table>");
+                dot_error!(rt, "usage: .import <file.csv> <table>");
             } else if !is_simple_sql_identifier(table_name) {
-                report_invalid_identifier("import");
+                report_invalid_identifier(rt, "import");
             } else if !Path::new(file_path).exists() {
-                eprintln!("error: .import cannot open file '{file_path}'");
+                dot_error!(rt, "error: .import cannot open file '{file_path}'");
             } else {
                 match fs::read_to_string(file_path) {
                     Ok(content) => {
@@ -1612,11 +1713,11 @@ ORDER BY
                         if let Some(header_line) = lines.next() {
                             let headers = parse_csv_line(header_line);
                             if headers.is_empty() {
-                                eprintln!("error: .import CSV header is empty");
+                                dot_error!(rt, "error: .import CSV header is empty");
                             } else if let Some(bad) =
                                 headers.iter().find(|h| !is_simple_sql_identifier(h))
                             {
-                                eprintln!(
+                                dot_error!(rt, 
                                     "error: .import CSV header column '{bad}' is not a simple identifier [A-Za-z_][A-Za-z0-9_]*"
                                 );
                             } else {
@@ -1650,7 +1751,7 @@ ORDER BY
                                     let val_list = vals.join(", ");
                                     let insert_sql = format!("INSERT INTO {table_name} ({col_list}) VALUES ({val_list})");
                                     if let Err(e) = conn.execute(&insert_sql).await {
-                                        eprintln!("error: .import failed at line {}: {e}", line_num + 2);
+                                        dot_error!(rt, "error: .import failed at line {}: {e}", line_num + 2);
                                         has_err = true;
                                         break;
                                     }
@@ -1660,9 +1761,9 @@ ORDER BY
                                 if has_err {
                                     if in_txn {
                                         let _ = conn.rollback().await;
-                                        eprintln!("Import failed: transaction rolled back.");
+                                        dot_error!(rt, "Import failed: transaction rolled back.");
                                     } else {
-                                        eprintln!("Import failed.");
+                                        dot_error!(rt, "Import failed.");
                                     }
                                 } else {
                                     if in_txn {
@@ -1673,7 +1774,7 @@ ORDER BY
                             }
                         }
                     }
-                    Err(e) => eprintln!("error: cannot read file '{file_path}': {e}"),
+                    Err(e) => dot_error!(rt, "error: cannot read file '{file_path}': {e}"),
                 }
             }
         }
@@ -1684,13 +1785,13 @@ ORDER BY
                     let mut writer = match rt.get_writer() {
                         Ok(w) => w,
                         Err(e) => {
-                            eprintln!("error: output writer: {e}");
+                            dot_error!(rt, "error: output writer: {e}");
                             return Ok(false);
                         }
                     };
                     let _ = render_result(&mut *writer, rt, &res);
                 }
-                Err(e) => eprintln!("error: {e}"),
+                Err(e) => dot_error!(rt, "error: {e}"),
             }
         }
         ".databases" => {
@@ -1700,18 +1801,18 @@ ORDER BY
                     let mut writer = match rt.get_writer() {
                         Ok(w) => w,
                         Err(e) => {
-                            eprintln!("error: output writer: {e}");
+                            dot_error!(rt, "error: output writer: {e}");
                             return Ok(false);
                         }
                     };
                     let _ = render_result(&mut *writer, rt, &res);
                 }
-                Err(e) => eprintln!("error: {e}"),
+                Err(e) => dot_error!(rt, "error: {e}"),
             }
         }
         ".finderr" => {
             if arg.is_empty() {
-                eprintln!("usage: .finderr <error_code>");
+                dot_error!(rt, "usage: .finderr <error_code>");
             } else if let Ok(code) = arg.parse::<i32>() {
                 if let Some(msg) = sqlicon_rs::lookup_error_message(code) {
                     println!("[{code}] {msg}");
@@ -1719,11 +1820,11 @@ ORDER BY
                     println!("[{code}] Unknown error code.");
                 }
             } else {
-                eprintln!("error: error code must be an integer");
+                dot_error!(rt, "error: error code must be an integer");
             }
         }
         other => {
-            eprintln!("error: unknown dot-command '{other}'. Type '.help' for available commands.");
+            dot_error!(rt, "error: unknown dot-command '{other}'. Type '.help' for available commands.");
         }
     }
     Ok(false)
@@ -1951,7 +2052,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let mut rt = ShellRuntime {
         mode: args.mode.unwrap_or(OutputMode::Aligned),
-        bail_on_error: args.bail,
+        bail_on_error: args.bail.unwrap_or(true),
         conn_profile: args.profile.clone().or_else(|| store.default_name.clone()),
         ..ShellRuntime::default()
     };
@@ -1970,35 +2071,34 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    // Mode: Inline command (-c)
-    if let Some(ref sql) = args.command {
-        if let Err(e) = execute_script(&mut conn, &mut rt, sql).await {
-            eprintln!("error: {e}");
-            process::exit(EXIT_SQL_ERROR);
+    // Non-interactive modes: inline command (-c), script file (-f), or piped stdin. Any
+    // failure, also one that did not stop the script, gives exit code EXIT_SQL_ERROR.
+    let script = if let Some(ref sql) = args.command {
+        Some(sql.clone())
+    } else if let Some(ref path) = args.file {
+        match fs::read_to_string(path) {
+            Ok(content) => Some(content),
+            Err(e) => {
+                eprintln!("error: cannot open script file '{path}': {e}");
+                process::exit(EXIT_MISUSE);
+            }
         }
-        return Ok(());
-    }
-
-    // Mode: Script file (-f)
-    if let Some(ref path) = args.file {
-        let content = fs::read_to_string(path)?;
-        if let Err(e) = execute_script(&mut conn, &mut rt, &content).await {
-            eprintln!("error: {e}");
-            process::exit(EXIT_SQL_ERROR);
-        }
-        return Ok(());
-    }
-
-    // Mode: Pipe from stdin
-    if !io::stdin().is_terminal() {
+    } else if !io::stdin().is_terminal() {
         let mut content = String::new();
         io::stdin().read_to_string(&mut content)?;
-        if let Err(e) = execute_script(&mut conn, &mut rt, &content).await {
-            eprintln!("error: {e}");
+        Some(content)
+    } else {
+        None
+    };
+    if let Some(script) = script {
+        if run_script(&mut conn, &mut rt, &script).await.failed {
             process::exit(EXIT_SQL_ERROR);
         }
         return Ok(());
     }
+
+    // The REPL reports errors and goes on, as in libsqli; bail applies to `.read` files.
+    rt.bail_on_error = args.bail.unwrap_or(false);
 
     // Mode: Interactive REPL (rustyline with persistent history and multiline SQL prompts)
     println!(
@@ -2015,9 +2115,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _ = rl.load_history(hp);
     }
 
-    let mut pending = String::new();
+    let mut buffer = StatementBuffer::default();
     loop {
-        let prompt = if pending.is_empty() {
+        let prompt = if buffer.is_empty() {
             "sqlicon> "
         } else {
             "...> "
@@ -2025,16 +2125,19 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let line = match rl.readline(prompt) {
             Ok(l) => l,
             Err(rustyline::error::ReadlineError::Interrupted) => {
-                if !pending.is_empty() {
-                    pending.clear();
+                if !buffer.is_empty() {
                     eprintln!("^C (cleared pending statement)");
                 } else {
                     eprintln!("^C");
                 }
+                buffer.clear();
                 continue;
             }
             Err(rustyline::error::ReadlineError::Eof) => {
                 println!();
+                if !buffer.is_empty() {
+                    eprintln!("warning: discarding incomplete statement");
+                }
                 break;
             }
             Err(err) => {
@@ -2044,36 +2147,25 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         };
 
         let trimmed = line.trim();
-        if pending.is_empty() {
-            if trimmed.is_empty() {
-                continue;
-            }
-            let _ = rl.add_history_entry(trimmed);
-            if trimmed.starts_with('.') {
-                if handle_dot_command(&mut conn, &mut rt, trimmed).await? {
-                    break;
-                }
-                continue;
-            }
-            if trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit") {
+        if trimmed.is_empty() && buffer.is_empty() {
+            continue;
+        }
+        let _ = rl.add_history_entry(trimmed);
+        if buffer.is_empty()
+            && (trimmed.eq_ignore_ascii_case("exit") || trimmed.eq_ignore_ascii_case("quit"))
+        {
+            break;
+        }
+
+        let mut quit = false;
+        for item in buffer.push_line(&line) {
+            if run_item(&mut conn, &mut rt, item).await.quit {
+                quit = true;
                 break;
             }
         }
-
-        if !pending.is_empty() {
-            pending.push('\n');
-        }
-        pending.push_str(&line);
-
-        // Execute once the accumulated input ends with a semicolon (or is a complete single-line
-        // statement without trailing continuation), matching sqlite3/sqlicon REPL ergonomics.
-        let ready = pending.trim_end().ends_with(';');
-        if ready {
-            let full_sql = std::mem::take(&mut pending);
-            let _ = rl.add_history_entry(full_sql.trim());
-            if let Err(e) = execute_script(&mut conn, &mut rt, &full_sql).await {
-                eprintln!("error: {e}");
-            }
+        if quit {
+            break;
         }
     }
 
@@ -2090,6 +2182,75 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn feed(lines: &[&str]) -> (Vec<ScriptItem>, Option<String>) {
+        let mut buffer = StatementBuffer::default();
+        let mut items: Vec<ScriptItem> = lines.iter().flat_map(|l| buffer.push_line(l)).collect();
+        let rest = buffer.finish();
+        items.extend(rest.clone().map(ScriptItem::Sql));
+        (items, rest)
+    }
+
+    fn sql(s: &str) -> ScriptItem {
+        ScriptItem::Sql(s.to_string())
+    }
+
+    fn dot(s: &str) -> ScriptItem {
+        ScriptItem::Dot(s.to_string())
+    }
+
+    #[test]
+    fn dot_commands_run_in_order_between_statements() {
+        let (items, _) = feed(&["SELECT 1;", ".mode csv", "SELECT 2;", ".headers off"]);
+        assert_eq!(
+            items,
+            [
+                sql("SELECT 1"),
+                dot(".mode csv"),
+                sql("SELECT 2"),
+                dot(".headers off")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dot_line_inside_pending_sql_is_sql() {
+        let (items, _) = feed(&["SELECT 'a", ".x';"]);
+        assert_eq!(items, [sql("SELECT 'a\n.x'")]);
+    }
+
+    #[test]
+    fn statements_end_at_the_lexer_terminator() {
+        let (items, rest) = feed(&[
+            "SELECT 1; -- note",
+            ".mode csv",
+            "SELECT 'x;",
+            "y' FROM t;",
+            "CREATE PROCEDURE p() DEFINE x INT;",
+            "LET x = 1; END PROCEDURE;",
+            "SELECT 3",
+        ]);
+        assert_eq!(
+            items,
+            [
+                sql("SELECT 1"),
+                dot(".mode csv"),
+                sql("SELECT 'x;\ny' FROM t"),
+                sql("CREATE PROCEDURE p() DEFINE x INT;\nLET x = 1; END PROCEDURE"),
+                sql("SELECT 3"),
+            ]
+        );
+        assert_eq!(rest.as_deref(), Some("SELECT 3"));
+    }
+
+    #[test]
+    fn comments_alone_are_not_pending_sql() {
+        let mut buffer = StatementBuffer::default();
+        assert!(buffer.push_line("-- header").is_empty());
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.push_line(".quit"), [dot(".quit")]);
+        assert_eq!(buffer.finish(), None);
+    }
 
     #[test]
     fn simple_identifier_matches_libsqli_rule() {
