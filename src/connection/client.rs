@@ -4758,6 +4758,116 @@ pub(crate) mod protocol_hardening_tests {
         assert!(matches!(err, Error::Protocol(_)), "{err:?}");
     }
 
+    /// Writes `wire`, closes the server's write side and dispatches one default turn.
+    async fn dispatch_wire(wire: &[u8]) -> (Connection, Result<TurnResult>) {
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), false);
+        server_io.write_all(wire).await.unwrap();
+        server_io.shutdown().await.unwrap();
+        let result = conn.dispatch_turn(TurnResult::default()).await;
+        (conn, result)
+    }
+
+    /// libsqli's `test_dispatch_insertdone_exposes_generated_serial8`.
+    #[tokio::test]
+    async fn insertdone_exposes_a_generated_serial8() {
+        let serial: u64 = 1_234_567_890_123;
+        let mut wire = BytesMut::new();
+        wire.put_u16(Opcode::Insertdone as u16);
+        wire.put_i16(1); // sign
+        wire.put_u32((serial & 0xFFFF_FFFF) as u32);
+        wire.put_u32((serial >> 32) as u32);
+        put_done_and_eot(&mut wire, 1);
+        let (_conn, turn) = dispatch_wire(&wire).await;
+        let turn = turn.unwrap();
+        assert_eq!(turn.generated_serial, Some(1_234_567_890_123));
+        assert_eq!(turn.rows_affected, 1);
+    }
+
+    /// libsqli's `test_dispatch_error_response_drains_truncated_string`: a 699-byte message
+    /// (odd, so padded) after a short statement offset, then SQ_EOT; all of it is consumed.
+    #[tokio::test]
+    async fn long_error_message_and_its_eot_are_consumed() {
+        let message = "x".repeat(699);
+        let mut wire = BytesMut::new();
+        wire.put_u16(Opcode::Err as u16);
+        wire.put_i16(-100);
+        wire.put_i16(0);
+        wire.put_u16(0); // statement offset (short form)
+        wire.put_u16(699);
+        wire.put_slice(message.as_bytes());
+        wire.put_u8(0); // pad
+        wire.put_u16(Opcode::Eot as u16);
+        let (mut conn, turn) = dispatch_wire(&wire).await;
+        match turn {
+            Err(Error::Server {
+                sqlcode: -100,
+                message: m,
+                ..
+            }) => assert_eq!(m, message),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(conn.stream.peek_u16(100).await.unwrap(), None);
+    }
+
+    /// libsqli's `test_receive_done_drains_dbopen_flags`.
+    #[tokio::test]
+    async fn done_followed_by_dbopen_flags_is_drained() {
+        let mut wire = BytesMut::new();
+        put_done_and_eot(&mut wire, 1);
+        wire.truncate(wire.len() - 2); // no SQ_EOT, as in the C fixture
+        wire.put_u16(0); // SQ_DBOPEN_FLAGS
+        wire.put_u16(1);
+        wire.put_u16(Opcode::Eot as u16);
+        let (mut conn, turn) = dispatch_wire(&wire).await;
+        let turn = turn.unwrap();
+        assert_eq!(turn.rows_affected, 1);
+        assert_eq!(conn.stream.peek_u16(100).await.unwrap(), None);
+    }
+
+    /// The column descriptors of libsqli's dispatch fixtures: two INT columns typed 0x0102
+    /// (INT with the NOT NULL bit), then two rows.
+    #[tokio::test]
+    async fn not_null_columns_keep_their_type_and_rows() {
+        let mut wire = BytesMut::new();
+        wire.put_u16(Opcode::Describe as u16);
+        wire.put_u16(STMT_SELECT);
+        wire.put_u16(1); // statement id
+        wire.put_u32(0); // cost
+        wire.put_u16(8); // tuple size
+        wire.put_u16(2); // fields
+        wire.put_u16(4); // names length
+        for i in 0..2u32 {
+            wire.put_u32(i); // field index
+            wire.put_u32(i * 4); // tuple offset
+            wire.put_u16(0x0102);
+            wire.put_u16(4);
+        }
+        wire.put_slice(b"a\0b\0");
+        for (a, b) in [(1, 2), (3, 4)] {
+            wire.put_u16(Opcode::Tuple as u16);
+            wire.put_u16(0);
+            wire.put_u32(8);
+            wire.put_i32(a);
+            wire.put_i32(b);
+        }
+        put_done_and_eot(&mut wire, 2);
+        let (_conn, turn) = dispatch_wire(&wire).await;
+        let turn = turn.unwrap();
+        assert_eq!(turn.columns.len(), 2);
+        for col in &turn.columns {
+            assert_eq!(col.col_type, ColumnType::Int);
+            assert_eq!(col.flags & 0x0100, 0x0100, "NOT NULL bit kept");
+        }
+        assert_eq!(turn.columns[1].name, "b");
+        let values: Vec<_> = turn
+            .rows
+            .iter()
+            .map(|r| (r.get_i32(0).unwrap(), r.get_i32(1).unwrap()))
+            .collect();
+        assert_eq!(values, [(Some(1), Some(2)), (Some(3), Some(4))]);
+    }
+
     #[tokio::test]
     async fn sq_reassoc_is_ignored_like_libsqli() {
         for strict in [false, true] {
@@ -4804,6 +4914,45 @@ pub(crate) mod protocol_hardening_tests {
         assert_eq!(
             open[26..],
             [0, Opcode::Hold as u8, 0, Opcode::Open as u8, 0, 12]
+        );
+    }
+
+    /// libsqli's `test_send_open_scroll_hold_cursor`: the OPEN group ends with SQ_SCROLL,
+    /// SQ_HOLD, SQ_OPEN, SQ_EOT.
+    #[tokio::test]
+    async fn scrollable_hold_cursor_open_ends_with_scroll_hold_open() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.set_cursor_holdability(CursorHoldability::HoldOverCommit);
+        let server = tokio::spawn(async move {
+            let mut open = [0u8; 34];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                server_io.read_exact(&mut open),
+            )
+            .await
+            .expect("OPEN group")
+            .unwrap();
+            let eot = (Opcode::Eot as u16).to_be_bytes();
+            server_io.write_all(&eot).await.unwrap();
+            (open, server_io)
+        });
+        conn.open_cursor(0x1234, true).await.unwrap();
+        let (open, _server_io) = server.await.unwrap();
+        assert_eq!(open[..4], [0, Opcode::Id as u8, 0x12, 0x34]);
+        assert_eq!(
+            open[26..],
+            [
+                0,
+                Opcode::Scroll as u8,
+                0,
+                Opcode::Hold as u8,
+                0,
+                Opcode::Open as u8,
+                0,
+                12
+            ]
         );
     }
 

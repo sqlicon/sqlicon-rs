@@ -141,6 +141,57 @@ mod tests {
         assert_eq!(buf[1], 0);
     }
 
+    /// libsqli's string length boundaries: up to 65535 bytes encode with the exact length
+    /// prefix; 65536 is OutOfRange and nothing is written.
+    #[test]
+    fn asc_string_length_boundaries() {
+        for len in [0usize, 1, 4096, 4097, 65535] {
+            let s = "a".repeat(len);
+            let mut prefix = [0u8; 2];
+            prefix.copy_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+
+            let mut out = BytesMut::new();
+            assert_eq!(encode_asc_str(&mut out, &s).unwrap(), 2 + len);
+            assert_eq!(out[..2], prefix);
+            let mut slice = vec![0u8; 2 + len];
+            assert_eq!(encode_asc_str_to_slice(&mut slice, &s).unwrap(), 2 + len);
+            assert_eq!(slice, out);
+
+            let mut out = BytesMut::new();
+            assert_eq!(
+                encode_asc_str_padded(&mut out, &s).unwrap(),
+                pad_even(2 + len)
+            );
+            assert_eq!(out.len(), pad_even(2 + len));
+            let mut slice = vec![0u8; pad_even(2 + len)];
+            let written = encode_asc_str_padded_to_slice(&mut slice, &s).unwrap();
+            assert_eq!(written, out.len());
+            assert_eq!(slice, out);
+        }
+
+        let s = "a".repeat(65536);
+        let mut out = BytesMut::new();
+        assert!(matches!(
+            encode_asc_str(&mut out, &s),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(matches!(
+            encode_asc_str_padded(&mut out, &s),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(out.is_empty());
+        let mut slice = vec![0xEEu8; 65540];
+        assert!(matches!(
+            encode_asc_str_to_slice(&mut slice, &s),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(matches!(
+            encode_asc_str_padded_to_slice(&mut slice, &s),
+            Err(Error::OutOfRange(_))
+        ));
+        assert!(slice.iter().all(|&b| b == 0xEE));
+    }
+
     #[test]
     fn test_asc_string_encode_overflow() {
         let mut buf = [0u8; 3];
