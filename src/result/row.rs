@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::result::column::ColumnInfo;
 use crate::types::column_type::ColumnType;
 use crate::types::date::{date_decode_wire, Date};
-use crate::types::datetime::{datetime_decode_wire, DateTime};
+use crate::types::datetime::{datetime_decode_wire, DateTime, TemporalField, TemporalRange};
 use crate::types::decimal::{decimal_decode_wire, decimal_wire_size, Decimal};
 use crate::types::temporal_wire_size;
 
@@ -922,6 +922,95 @@ impl Row {
             Ok(None)
         } else {
             Ok(Some(dt))
+        }
+    }
+
+    /// Returns a DATE or DATETIME column as whole days since the Unix epoch, like libsqli's
+    /// `sqli_result_get_epoch_days`: DATETIME fields the column lacks are taken from
+    /// 1970-01-01 00:00:00, and there is no time zone conversion.
+    ///
+    /// # Errors
+    /// [`Error::TypeMismatch`] for other column types; [`Error::OutOfRange`] if `index` is
+    /// out of bounds; any error of [`get_date`](Self::get_date) or
+    /// [`get_datetime`](Self::get_datetime), or of completing the value (e.g. a `MONTH TO
+    /// DAY` value of February 29, which 1970 lacks).
+    pub fn get_epoch_days(&self, index: usize) -> Result<Option<i64>> {
+        self.epoch_timestamp(index)?
+            .map(|ts| ts.to_epoch_days())
+            .transpose()
+    }
+
+    /// Returns a DATE or DATETIME column as whole seconds since the Unix epoch; see
+    /// [`get_epoch_days`](Self::get_epoch_days) (`sqli_result_get_epoch_sec`).
+    ///
+    /// # Errors
+    /// As [`get_epoch_days`](Self::get_epoch_days).
+    pub fn get_epoch_sec(&self, index: usize) -> Result<Option<i64>> {
+        self.epoch_timestamp(index)?
+            .map(|ts| ts.to_epoch_sec())
+            .transpose()
+    }
+
+    /// Returns a DATE or DATETIME column as milliseconds since the Unix epoch, with the
+    /// fraction truncated; see [`get_epoch_days`](Self::get_epoch_days)
+    /// (`sqli_result_get_epoch_ms`).
+    ///
+    /// # Errors
+    /// As [`get_epoch_days`](Self::get_epoch_days).
+    pub fn get_epoch_ms(&self, index: usize) -> Result<Option<i64>> {
+        self.epoch_timestamp(index)?
+            .map(|ts| ts.to_epoch_ms())
+            .transpose()
+    }
+
+    /// Reads a DATE or DATETIME column as a `YEAR TO FRACTION` value, with the fields the
+    /// column lacks taken from 1970-01-01 00:00:00.
+    fn epoch_timestamp(&self, index: usize) -> Result<Option<DateTime>> {
+        let col = self.column_checked(index)?;
+        let full_range = TemporalRange {
+            first: TemporalField::Year,
+            last: TemporalField::Fraction,
+            fractional_digits: 9,
+        };
+        match col.col_type {
+            ColumnType::Date => Ok(self.get_date(index)?.map(|date| DateTime {
+                range: full_range,
+                year: date.year,
+                month: date.month,
+                day: date.day,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+                is_null: false,
+            })),
+            ColumnType::DateTime => Ok(self.get_datetime(index)?.map(|dt| {
+                let has = |field: TemporalField| (dt.range.first..=dt.range.last).contains(&field);
+                let pick = |field, value: u8, default: u8| if has(field) { value } else { default };
+                DateTime {
+                    range: full_range,
+                    year: if has(TemporalField::Year) {
+                        dt.year
+                    } else {
+                        1970
+                    },
+                    month: pick(TemporalField::Month, dt.month, 1),
+                    day: pick(TemporalField::Day, dt.day, 1),
+                    hour: pick(TemporalField::Hour, dt.hour, 0),
+                    minute: pick(TemporalField::Minute, dt.minute, 0),
+                    second: pick(TemporalField::Second, dt.second, 0),
+                    nanosecond: if has(TemporalField::Fraction) {
+                        dt.nanosecond
+                    } else {
+                        0
+                    },
+                    is_null: false,
+                }
+            })),
+            other => Err(Error::TypeMismatch {
+                expected: "DATE or DATETIME",
+                found: other.name(),
+            }),
         }
     }
 

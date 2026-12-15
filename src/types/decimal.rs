@@ -50,6 +50,20 @@ pub fn decode_type(descriptor: u16) -> Result<DecimalType> {
     })
 }
 
+/// Builds the wire qualifier of a `DECIMAL(precision, scale)`, or of a floating-point
+/// `DECIMAL(precision)` for `scale` `None`, as libsqli's `sqli_bind_decimal` does.
+///
+/// # Errors
+/// [`Error::OutOfRange`] if `precision` is outside 1..=32 or `scale` exceeds it.
+pub(crate) fn qualifier(precision: u8, scale: Option<u8>) -> Result<u16> {
+    if precision == 0 || precision > MAX_PRECISION || scale.is_some_and(|s| s > precision) {
+        return Err(Error::OutOfRange(format!(
+            "DECIMAL({precision}, {scale:?}) needs precision 1..=32 and scale <= precision"
+        )));
+    }
+    Ok(u16::from(precision) << 8 | u16::from(scale.unwrap_or(FLOATING_SCALE)))
+}
+
 pub fn decimal_wire_size(descriptor: u16) -> Result<usize> {
     decode_type(descriptor).map(|t| t.width)
 }
@@ -796,6 +810,19 @@ pub fn decimal_decode_wire(bytes: &[u8], descriptor: u16) -> Result<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualifier_builder_checks_precision_and_scale() {
+        assert_eq!(qualifier(10, Some(2)).unwrap(), 0x0A02);
+        assert_eq!(qualifier(32, Some(32)).unwrap(), 0x2020);
+        assert_eq!(qualifier(16, None).unwrap(), 0x10FF);
+        for (precision, scale) in [(0, Some(0)), (33, Some(0)), (5, Some(6)), (0, None)] {
+            assert!(
+                matches!(qualifier(precision, scale), Err(Error::OutOfRange(_))),
+                "{precision} {scale:?}"
+            );
+        }
+    }
 
     #[test]
     fn untrimmed_values_encode_like_trimmed_ones() {

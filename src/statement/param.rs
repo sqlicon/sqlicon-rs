@@ -4,15 +4,17 @@ use crate::connection::sblob::{SblobHandle, SblobType};
 use crate::error::{Error, Result};
 use crate::types::column_type::ColumnType;
 use crate::types::date::{date_encode_wire, Date};
-use crate::types::datetime::{datetime_encode_wire, interval_encode_wire, DateTime, Interval};
-use crate::types::decimal::{decimal_encode_wire, Decimal};
+use crate::types::datetime::{
+    datetime_encode_wire, interval_encode_wire, DateTime, Interval, TEMPORAL_WIRE_CAPACITY,
+};
+use crate::types::decimal::{decimal_encode_wire, Decimal, DECIMAL_WIRE_CAPACITY};
 use bytes::{BufMut, BytesMut};
 
 /// Parameter values that can be bound to a PreparedStatement.
 ///
-/// `Decimal`/`DateTime`/`Interval` have no `From` impl: binding one always requires an
-/// explicit protocol qualifier (`ParameterValue::Decimal(value, qualifier)`), so there is
-/// no single-argument conversion to offer. Every other variant has one, so most call sites
+/// `Decimal`/`DateTime`/`Interval` have no `From` impl: binding one requires a declared
+/// type, built by [`ParameterValue::decimal`], [`ParameterValue::datetime`] and
+/// [`ParameterValue::interval`] (or given as a raw wire qualifier in the variant). Every other variant has one, so most call sites
 /// can bind with `.into()` instead of naming the variant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParameterValue {
@@ -48,6 +50,69 @@ impl ParameterValue {
     /// Returns a typed SQL `NULL` for a `FLOAT` parameter (`sqli_bind_null_double`).
     pub const fn null_float() -> Self {
         Self::NullTyped(ColumnType::Float)
+    }
+
+    /// Returns a `DECIMAL(precision, scale)` parameter, or a floating-point
+    /// `DECIMAL(precision)` for `scale` `None` (`sqli_bind_decimal`). The server converts it
+    /// to the target column's type.
+    ///
+    /// # Errors
+    /// [`Error::OutOfRange`] for precision outside 1..=32, a scale above it, or a value
+    /// with more digits than declared; [`Error::Inexact`] if the scale drops nonzero digits.
+    pub fn decimal(value: Decimal, precision: u8, scale: Option<u8>) -> Result<Self> {
+        let qualifier = crate::types::decimal::qualifier(precision, scale)?;
+        decimal_encode_wire(&value, qualifier, &mut [0u8; DECIMAL_WIRE_CAPACITY])?;
+        Ok(Self::Decimal(value, qualifier))
+    }
+
+    /// Returns a `DATETIME` parameter declared with the value's own range
+    /// (`sqli_bind_datetime`).
+    ///
+    /// # Errors
+    /// See [`TemporalRange::datetime_qualifier`](crate::types::datetime::TemporalRange::datetime_qualifier);
+    /// [`Error::OutOfRange`] if a field does not fit its range.
+    pub fn datetime(value: DateTime) -> Result<Self> {
+        let qualifier = value.range.datetime_qualifier()?;
+        datetime_encode_wire(&value, qualifier, &mut [0u8; TEMPORAL_WIRE_CAPACITY])?;
+        Ok(Self::DateTime(value, qualifier))
+    }
+
+    /// Returns an `INTERVAL` parameter declared with the value's own range and
+    /// `leading_digits` digits in its first field (`sqli_bind_interval`).
+    ///
+    /// # Errors
+    /// See [`TemporalRange::interval_qualifier`](crate::types::datetime::TemporalRange::interval_qualifier);
+    /// [`Error::OutOfRange`] if the first field has more digits than `leading_digits`.
+    pub fn interval(value: Interval, leading_digits: u8) -> Result<Self> {
+        let qualifier = value.range.interval_qualifier(leading_digits)?;
+        interval_encode_wire(&value, qualifier, &mut [0u8; TEMPORAL_WIRE_CAPACITY])?;
+        Ok(Self::Interval(value, qualifier))
+    }
+
+    /// Returns a `DATETIME YEAR TO SECOND` parameter for Unix epoch seconds, without time
+    /// zone conversion (`sqli_bind_epoch_sec`).
+    ///
+    /// # Errors
+    /// [`Error::OutOfRange`] outside the years 1..=9999.
+    pub fn epoch_sec(sec: i64) -> Result<Self> {
+        Self::datetime(DateTime::from_epoch_sec(sec)?)
+    }
+
+    /// Returns a `DATETIME YEAR TO FRACTION(3)` parameter for Unix epoch milliseconds,
+    /// without time zone conversion (`sqli_bind_epoch_ms`).
+    ///
+    /// # Errors
+    /// [`Error::OutOfRange`] outside the years 1..=9999.
+    pub fn epoch_ms(ms: i64) -> Result<Self> {
+        Self::datetime(DateTime::from_epoch_ms(ms)?)
+    }
+
+    /// Returns a `DATE` parameter for days since the Unix epoch (`sqli_bind_epoch_days`).
+    ///
+    /// # Errors
+    /// [`Error::OutOfRange`] outside the years 1..=9999.
+    pub fn epoch_days(days: i64) -> Result<Self> {
+        Ok(Self::Date(Date::from_epoch_days(days)?))
     }
 }
 

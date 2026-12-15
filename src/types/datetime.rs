@@ -14,6 +14,8 @@ const ZERO_MARKER: u8 = 128;
 const WIRE_SECOND: u32 = 10;
 const WIRE_FRACTION_START: u32 = 12;
 const MAX_LEADING_DIGITS: u32 = 9;
+/// Most fractional digits a wire qualifier carries (FRACTION(5)).
+const MAX_WIRE_FRACTION_DIGITS: u32 = 5;
 const YEAR_DIGITS: u32 = 4;
 const ORDINARY_DIGITS: u32 = 2;
 
@@ -67,6 +69,66 @@ impl TemporalRange {
             return invalid("fractional digits without FRACTION");
         }
         Ok(())
+    }
+
+    /// Builds the wire qualifier of a `DATETIME` with this range, as libsqli's
+    /// `sqli_bind_datetime` does: YEAR has 4 digits, the other fields 2.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidArgument`] if the range is invalid (see [`validate`](Self::validate)).
+    /// - [`Error::OutOfRange`] for more than 5 fractional digits, the wire maximum.
+    pub fn datetime_qualifier(&self) -> Result<u16> {
+        self.qualifier(false, 0)
+    }
+
+    /// Builds the wire qualifier of an `INTERVAL` with this range and `leading_digits`
+    /// digits in its first field, e.g. 5 for `INTERVAL DAY(5) TO SECOND`, as libsqli's
+    /// `sqli_bind_interval` does.
+    ///
+    /// # Errors
+    /// - [`Error::InvalidArgument`] if the range is invalid (see [`validate`](Self::validate)).
+    /// - [`Error::OutOfRange`] for more than 5 fractional digits, or `leading_digits`
+    ///   outside 1..=9 (it must be 0 for a FRACTION-only range).
+    pub fn interval_qualifier(&self, leading_digits: u8) -> Result<u16> {
+        self.qualifier(true, leading_digits)
+    }
+
+    fn qualifier(&self, interval: bool, leading_digits: u8) -> Result<u16> {
+        self.validate(interval)?;
+        let fraction_digits = u32::from(self.fractional_digits);
+        if fraction_digits > MAX_WIRE_FRACTION_DIGITS {
+            return Err(Error::OutOfRange(format!(
+                "{fraction_digits} fractional digits exceed the wire maximum of {MAX_WIRE_FRACTION_DIGITS}"
+            )));
+        }
+        let fraction_first = self.first == TemporalField::Fraction;
+        let leading = u32::from(leading_digits);
+        if interval && (fraction_first != (leading == 0) || leading > MAX_LEADING_DIGITS) {
+            return Err(Error::OutOfRange(format!(
+                "INTERVAL leading precision {leading} must be 1..={MAX_LEADING_DIGITS} (0 for FRACTION only)"
+            )));
+        }
+        let wire_start = |field: TemporalField| (u32::from(field as u8) - 1) * 2;
+        let start = wire_start(self.first);
+        let end = if self.last == TemporalField::Fraction {
+            WIRE_SECOND + fraction_digits
+        } else {
+            wire_start(self.last)
+        };
+        let leading = match (interval, self.first) {
+            (true, _) => leading,
+            (false, TemporalField::Year) => YEAR_DIGITS,
+            (false, _) => ORDINARY_DIGITS,
+        };
+        let digits = if fraction_first {
+            fraction_digits
+        } else {
+            leading + end - start
+        };
+        let qualifier = u16::try_from((digits << 8) | (start << 4) | end)
+            .map_err(|_| Error::OutOfRange("temporal qualifier exceeds u16".into()))?;
+        decode_range(qualifier, interval)?;
+        Ok(qualifier)
     }
 }
 
@@ -1137,6 +1199,39 @@ pub fn interval_encode_wire(value: &Interval, qualifier: u16, bytes: &mut [u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualifier_builders_match_the_server_encoding() {
+        use TemporalField::{Day, Fraction, Hour, Minute, Second, Year};
+        let r = |first, last, fractional_digits| TemporalRange {
+            first,
+            last,
+            fractional_digits,
+        };
+        assert_eq!(r(Year, Second, 0).datetime_qualifier().unwrap(), 0x0E0A);
+        assert_eq!(r(Year, Fraction, 3).datetime_qualifier().unwrap(), 0x110D);
+        assert_eq!(r(Hour, Minute, 0).datetime_qualifier().unwrap(), 0x0468);
+        assert_eq!(r(Day, Second, 0).interval_qualifier(3).unwrap(), 0x094A);
+        assert_eq!(r(Day, Second, 0).interval_qualifier(5).unwrap(), 0x0B4A);
+        assert_eq!(
+            r(Fraction, Fraction, 3).interval_qualifier(0).unwrap(),
+            0x03CD
+        );
+
+        let out_of_range = |res: Result<u16>| matches!(res, Err(Error::OutOfRange(_)));
+        assert!(out_of_range(r(Year, Fraction, 6).datetime_qualifier()));
+        assert!(out_of_range(r(Day, Second, 0).interval_qualifier(0)));
+        assert!(out_of_range(r(Day, Second, 0).interval_qualifier(10)));
+        assert!(out_of_range(r(Fraction, Fraction, 3).interval_qualifier(2)));
+        assert!(matches!(
+            r(Year, Day, 0).interval_qualifier(4),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            r(Second, Year, 0).datetime_qualifier(),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
 
     const FULL_DATETIME: u16 = 0x0E0A; // YEAR TO SECOND
     const YEAR_DATETIME: u16 = 0x0400; // YEAR TO YEAR
