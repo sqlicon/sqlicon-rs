@@ -3465,8 +3465,8 @@ pub fn lookup_error_message(code: i32) -> Option<String> {
     if let Ok(idx) = CODE_TABLE.binary_search_by_key(&code, |&(c, _)| c) {
         return decode_entry(CODE_TABLE[idx].1 as usize);
     }
-    if code != 0 {
-        if let Ok(idx) = CODE_TABLE.binary_search_by_key(&(-code), |&(c, _)| c) {
+    if let Some(negated) = code.checked_neg().filter(|&n| n != 0) {
+        if let Ok(idx) = CODE_TABLE.binary_search_by_key(&negated, |&(c, _)| c) {
             return decode_entry(CODE_TABLE[idx].1 as usize);
         }
     }

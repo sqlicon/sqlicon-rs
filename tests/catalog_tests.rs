@@ -34,3 +34,11 @@ fn test_catalog_lookup_standard_codes() {
     assert_eq!(lookup_error_message(-999999), None);
 }
 
+#[test]
+fn lookup_of_extreme_codes_does_not_panic() {
+    use sqlicon_rs::lookup_error_message;
+    let _ = lookup_error_message(i32::MIN);
+    let _ = lookup_error_message(i32::MAX);
+    assert_eq!(lookup_error_message(206), lookup_error_message(-206));
+}
+

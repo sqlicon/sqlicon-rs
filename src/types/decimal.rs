@@ -123,13 +123,14 @@ impl Decimal {
         }
     }
 
+    /// Number of coefficient digits (at least 1). Zero limbs above the most significant
+    /// non-zero one do not count, so an untrimmed value such as `limbs: [5, 0]` has 1 digit.
     pub fn digits(&self) -> usize {
-        if self.limbs.is_empty() {
+        let Some((top_index, &top)) = self.limbs.iter().enumerate().rfind(|(_, l)| **l != 0) else {
             return 1;
-        }
-        let mut digits = (self.limbs.len() - 1) * DECIMAL_LIMB_DIGITS;
-        // `limbs` is non-empty here: the empty case returned above.
-        let mut top = *self.limbs.last().expect("limbs is non-empty, checked above");
+        };
+        let mut digits = top_index * DECIMAL_LIMB_DIGITS;
+        let mut top = top;
         while top > 0 {
             digits += 1;
             top /= 10;
@@ -137,7 +138,11 @@ impl Decimal {
         digits
     }
 
+    /// Number of trailing zero digits of the coefficient; `0` for a zero value.
     pub fn trailing_zeros(&self) -> usize {
+        if Self::is_limbs_zero(&self.limbs) {
+            return 0;
+        }
         let mut zeros = 0;
         for &limb in &self.limbs {
             if limb == 0 {
@@ -539,7 +544,7 @@ impl fmt::Display for Decimal {
         let exponent = (digits as i64) - 1 - (self.scale as i64);
         let scientific = self.scale < 0 || exponent < -6;
 
-        if self.negative {
+        if self.negative && !self.is_zero() {
             write!(f, "-")?;
         }
 
@@ -599,8 +604,8 @@ pub fn decimal_encode_wire(
 
     let mut encoded = [0u8; DECIMAL_WIRE_CAPACITY];
     if !value.is_null {
-        if value.limbs.is_empty() {
-            encoded[0] = POSITIVE_FLAG;
+        if Decimal::is_limbs_zero(&value.limbs) {
+            encoded[0] = POSITIVE_FLAG; // also for an untrimmed or negative zero
         } else {
             encode_coefficient(value, &dtype, &mut encoded)?;
         }
@@ -617,7 +622,7 @@ fn encode_coefficient(
 ) -> Result<()> {
     let digits = value.digits();
     let zeros = value.trailing_zeros();
-    let significant = digits - zeros;
+    let significant = digits.saturating_sub(zeros);
 
     if dtype.scale == FLOATING_SCALE {
         if significant > dtype.precision as usize {
@@ -790,6 +795,31 @@ pub fn decimal_decode_wire(bytes: &[u8], descriptor: u16) -> Result<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untrimmed_values_encode_like_trimmed_ones() {
+        for (limbs, negative) in [
+            (vec![0, 0], false),
+            (vec![0], true),
+            (vec![5, 0], false),
+            (vec![0, 7, 0, 0], true),
+        ] {
+            let raw = Decimal {
+                limbs: limbs.clone(),
+                scale: 2,
+                negative,
+                is_null: false,
+            };
+            let mut trimmed = raw.clone();
+            trimmed.trim();
+            assert_eq!(raw.digits(), trimmed.digits(), "{limbs:?}");
+            let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+            let n = decimal_encode_wire(&raw, 0x1002, &mut a).expect("encode untrimmed");
+            let m = decimal_encode_wire(&trimmed, 0x1002, &mut b).expect("encode trimmed");
+            assert_eq!(a[..n], b[..m], "{limbs:?}");
+            assert_eq!(raw.to_string(), trimmed.to_string(), "{limbs:?}");
+        }
+    }
 
     const FLOATING32: u16 = 0x20FF;
     const FIXED8_4: u16 = 0x0804;
