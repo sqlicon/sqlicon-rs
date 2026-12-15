@@ -2,7 +2,7 @@
 
 use sqlicon_rs::statement::{is_blank_sql, split_complete_statements};
 use sqlicon_rs::{
-    query, ColumnType, ConnectParams, Connection, Profile, ProfileStore, QueryResult, Row, SslMode,
+    query, ColumnInfo, ColumnType, ConnectParams, Connection, Profile, ProfileStore, QueryResult, Row, SslMode,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -446,7 +446,10 @@ struct ShellRuntime {
     bail_on_error: bool,
     timer_on: bool,
     null_value: String,
-    output_path: Option<String>,
+    /// `.output FILE`: opened (and truncated) once by the command, then appended to by
+    /// every statement until `.output stdout`, as in libsqli.
+    output: Option<(String, fs::File)>,
+    /// `.once FILE`: used by the next statement whose query succeeds.
     once_path: Option<String>,
     width_overrides: Vec<usize>,
     read_depth: usize,
@@ -472,7 +475,7 @@ impl Default for ShellRuntime {
             bail_on_error: false,
             timer_on: false,
             null_value: "NULL".into(),
-            output_path: None,
+            output: None,
             once_path: None,
             width_overrides: Vec::new(),
             read_depth: 0,
@@ -483,6 +486,9 @@ impl Default for ShellRuntime {
 }
 
 impl ShellRuntime {
+    /// Returns the destination for the next output: a pending `.once` file (truncated,
+    /// consumed here), else the `.output` file, else stdout. Statements call this only after
+    /// their query succeeded, so a failing statement leaves `.once` pending.
     fn get_writer(&mut self) -> Result<Box<dyn Write>, io::Error> {
         if let Some(path) = self.once_path.take() {
             let file = OpenOptions::new()
@@ -491,13 +497,8 @@ impl ShellRuntime {
                 .truncate(true)
                 .open(path)?;
             Ok(Box::new(file))
-        } else if let Some(ref path) = self.output_path {
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(path)?;
-            Ok(Box::new(file))
+        } else if let Some((_, file)) = &self.output {
+            Ok(Box::new(file.try_clone()?))
         } else {
             Ok(Box::new(io::stdout()))
         }
@@ -567,305 +568,225 @@ fn escape_markdown_cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\n', '\r'], "<br>")
 }
 
-fn render_result(out: &mut dyn Write, rt: &ShellRuntime, result: &QueryResult) -> io::Result<()> {
-    if result.columns.is_empty() {
-        writeln!(out, "{} row(s) affected", result.rows_affected)?;
-        return Ok(());
+/// Renders rows in the current output mode, the same for statements and dot commands.
+/// Every cell goes through [`format_cli_cell`], so LOB placeholders and the embedded-NUL
+/// check apply everywhere and a value that cannot be decoded is an error, not `NULL`.
+/// Aligned mode keeps the formatted rows to size its columns; the other modes stream.
+struct RowRenderer<'a> {
+    rt: &'a ShellRuntime,
+    columns: Vec<ColumnInfo>,
+    /// Aligned mode: the formatted cells of every row.
+    aligned: Vec<Vec<String>>,
+    rows: u64,
+}
+
+impl<'a> RowRenderer<'a> {
+    fn new(rt: &'a ShellRuntime, columns: &[ColumnInfo]) -> Self {
+        Self {
+            rt,
+            columns: columns.to_vec(),
+            aligned: Vec::new(),
+            rows: 0,
+        }
     }
 
-    match rt.mode {
-        OutputMode::Aligned => {
-            let mut col_widths: Vec<usize> = result
-                .columns
-                .iter()
-                .map(|c| c.name.len())
-                .collect();
-
-            // Apply manual width overrides
-            for (idx, &w) in rt.width_overrides.iter().enumerate() {
-                if idx < col_widths.len() && w > 0 {
-                    col_widths[idx] = col_widths[idx].max(w);
-                }
-            }
-
-            let mut formatted_rows = Vec::with_capacity(result.rows.len());
-            for row in &result.rows {
-                let mut row_strs = Vec::with_capacity(result.columns.len());
-                for (col_idx, _) in result.columns.iter().enumerate() {
-                    let val_str = if row.is_null(col_idx) {
-                        rt.null_value.clone()
-                    } else {
-                        row.get_display_value(col_idx).unwrap_or_else(|_| rt.null_value.clone())
-                    };
-                    col_widths[col_idx] = col_widths[col_idx].max(val_str.len());
-                    row_strs.push(val_str);
-                }
-                formatted_rows.push(row_strs);
-            }
-
-            if rt.headers {
-                let header_line = result
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| format!("{:<width$}", c.name, width = col_widths[i]))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                writeln!(out, "{header_line}")?;
-
-                let sep_line = col_widths
-                    .iter()
-                    .map(|&w| "-".repeat(w))
-                    .collect::<Vec<_>>()
-                    .join("-+-");
-                writeln!(out, "{sep_line}")?;
-            }
-
-            for row in formatted_rows {
-                let row_line = row
-                    .iter()
-                    .enumerate()
-                    .map(|(i, val)| format!("{:<width$}", val, width = col_widths[i]))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                writeln!(out, "{row_line}")?;
-            }
-
-            writeln!(out, "{} row(s) affected", result.rows.len().max(result.rows_affected as usize))?;
-        }
-        OutputMode::Csv => {
-            if rt.headers {
-                let hdr = result
+    fn begin(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        match self.rt.mode {
+            OutputMode::Csv if self.rt.headers => {
+                let hdr: Vec<String> = self
                     .columns
                     .iter()
                     .map(|c| escape_csv_value(&c.name))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                writeln!(out, "{hdr}")?;
+                    .collect();
+                writeln!(out, "{}", hdr.join(","))
             }
-            for row in &result.rows {
-                let mut line_parts = Vec::with_capacity(result.columns.len());
-                for (col_idx, _) in result.columns.iter().enumerate() {
-                    if row.is_null(col_idx) {
-                        line_parts.push(rt.null_value.clone());
-                    } else {
-                        let s = row.get_display_value(col_idx).unwrap_or_default();
-                        line_parts.push(escape_csv_value(&s));
-                    }
-                }
-                writeln!(out, "{}", line_parts.join(","))?;
+            OutputMode::Markdown if self.rt.headers => {
+                let hdr: Vec<String> = self
+                    .columns
+                    .iter()
+                    .map(|c| escape_markdown_cell(&c.name))
+                    .collect();
+                writeln!(out, "| {} |", hdr.join(" | "))?;
+                let sep = vec!["---"; self.columns.len()];
+                writeln!(out, "| {} |", sep.join(" | "))
             }
+            OutputMode::Json => writeln!(out, "["),
+            _ => Ok(()),
         }
-        OutputMode::Line => {
-            for row in &result.rows {
-                for (col_idx, col) in result.columns.iter().enumerate() {
-                    let val = if row.is_null(col_idx) {
-                        &rt.null_value
-                    } else {
-                        &row.get_display_value(col_idx).unwrap_or_default()
-                    };
-                    writeln!(out, "{} = {}", col.name, val)?;
-                }
-                writeln!(out)?;
+    }
+
+    fn row(&mut self, out: &mut dyn Write, row: &Row) -> io::Result<()> {
+        let null_value = &self.rt.null_value;
+        let cells = (0..self.columns.len())
+            .map(|i| format_cli_cell(row, i, null_value))
+            .collect::<io::Result<Vec<String>>>()?;
+        let first = self.rows == 0;
+        self.rows = self.rows.saturating_add(1);
+        match self.rt.mode {
+            OutputMode::Aligned => {
+                self.aligned.push(cells);
+                Ok(())
             }
-        }
-        OutputMode::Json => {
-            write!(out, "[")?;
-            for (r_idx, row) in result.rows.iter().enumerate() {
-                if r_idx > 0 {
-                    write!(out, ",")?;
-                }
-                write!(out, "{{")?;
-                for (c_idx, col) in result.columns.iter().enumerate() {
-                    if c_idx > 0 {
-                        write!(out, ",")?;
-                    }
-                    write!(out, "{}:", escape_json_string(&col.name))?;
-                    if row.is_null(c_idx) {
-                        write!(out, "null")?;
-                    } else {
-                        let s = row.get_display_value(c_idx).unwrap_or_default();
-                        write!(out, "{}", escape_json_string(&s))?;
-                    }
-                }
-                write!(out, "}}")?;
+            OutputMode::Csv => {
+                let line: Vec<String> = cells.iter().map(|c| escape_csv_value(c)).collect();
+                writeln!(out, "{}", line.join(","))
             }
-            writeln!(out, "]")?;
-        }
-        OutputMode::Markdown => {
-            if rt.headers {
-                let mut hdr_parts = Vec::with_capacity(result.columns.len());
-                let mut sep_parts = Vec::with_capacity(result.columns.len());
-                for col in &result.columns {
-                    hdr_parts.push(escape_markdown_cell(&col.name));
-                    sep_parts.push("---".to_string());
+            OutputMode::Line => {
+                let width = self.columns.iter().map(|c| c.name.len()).max().unwrap_or(0);
+                if !first {
+                    writeln!(out)?;
                 }
-                writeln!(out, "| {} |", hdr_parts.join(" | "))?;
-                writeln!(out, "| {} |", sep_parts.join(" | "))?;
+                for (col, cell) in self.columns.iter().zip(&cells) {
+                    writeln!(out, "{:>width$} = {cell}", col.name)?;
+                }
+                Ok(())
             }
-            for row in &result.rows {
-                let mut cells = Vec::with_capacity(result.columns.len());
-                for (col_idx, _) in result.columns.iter().enumerate() {
-                    if row.is_null(col_idx) {
-                        cells.push(escape_markdown_cell(&rt.null_value));
-                    } else {
-                        let s = row.get_display_value(col_idx).unwrap_or_default();
-                        cells.push(escape_markdown_cell(&s));
-                    }
+            OutputMode::Json => {
+                if !first {
+                    writeln!(out, ",")?;
                 }
-                writeln!(out, "| {} |", cells.join(" | "))?;
+                let fields: Vec<String> = self
+                    .columns
+                    .iter()
+                    .zip(&cells)
+                    .enumerate()
+                    .map(|(i, (col, cell))| {
+                        let value = if row.is_null(i) {
+                            "null".to_string()
+                        } else {
+                            escape_json_string(cell)
+                        };
+                        format!("{}: {value}", escape_json_string(&col.name))
+                    })
+                    .collect();
+                write!(out, "  {{{}}}", fields.join(", "))
+            }
+            OutputMode::Markdown => {
+                let line: Vec<String> = cells.iter().map(|c| escape_markdown_cell(c)).collect();
+                writeln!(out, "| {} |", line.join(" | "))
             }
         }
     }
 
-    Ok(())
+    /// Writes what the mode keeps for the end and returns the number of rows.
+    fn finish(self, out: &mut dyn Write) -> io::Result<u64> {
+        match self.rt.mode {
+            OutputMode::Aligned => {
+                let mut widths: Vec<usize> = self.columns.iter().map(|c| c.name.len()).collect();
+                for (width, &forced) in widths.iter_mut().zip(&self.rt.width_overrides) {
+                    *width = (*width).max(forced);
+                }
+                for cells in &self.aligned {
+                    for (width, cell) in widths.iter_mut().zip(cells) {
+                        *width = (*width).max(cell.len());
+                    }
+                }
+                let line = |cells: &mut dyn Iterator<Item = &str>| {
+                    cells
+                        .zip(&widths)
+                        .map(|(cell, &width)| format!("{cell:<width$}"))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                };
+                if self.rt.headers {
+                    writeln!(
+                        out,
+                        "{}",
+                        line(&mut self.columns.iter().map(|c| c.name.as_str()))
+                    )?;
+                    let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
+                    writeln!(out, "{}", sep.join("-+-"))?;
+                }
+                for cells in &self.aligned {
+                    writeln!(out, "{}", line(&mut cells.iter().map(String::as_str)))?;
+                }
+            }
+            OutputMode::Json => {
+                if self.rows > 0 {
+                    writeln!(out)?;
+                }
+                writeln!(out, "]")?;
+            }
+            _ => {}
+        }
+        Ok(self.rows)
+    }
 }
 
-fn is_query_sql(sql: &str) -> bool {
-    let s = sql.trim_start();
-    let first_word = s.split_whitespace().next().unwrap_or("").to_uppercase();
-    matches!(
-        first_word.as_str(),
-        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "EXPLAIN" | "VALUES"
-    )
+/// Renders a fetched result (dot commands) and returns its row count.
+fn render_result(out: &mut dyn Write, rt: &ShellRuntime, result: &QueryResult) -> io::Result<u64> {
+    let mut renderer = RowRenderer::new(rt, &result.columns);
+    renderer.begin(out)?;
+    for row in &result.rows {
+        renderer.row(out, row)?;
+    }
+    let rows = renderer.finish(out)?;
+    out.flush()?;
+    Ok(rows)
 }
 
+/// Renders a result as it is fetched and returns its row count.
 async fn render_stream(
     out: &mut dyn Write,
     rt: &ShellRuntime,
     stream: &mut sqlicon_rs::RowStream<'_>,
-) -> Result<(), sqlicon_rs::Error> {
-    let cols = stream.columns().to_vec();
-    if cols.is_empty() {
-        return Ok(());
+) -> Result<u64, sqlicon_rs::Error> {
+    let mut renderer = RowRenderer::new(rt, stream.columns());
+    renderer.begin(out)?;
+    while let Some(row) = stream.next().await? {
+        renderer.row(out, &row)?;
     }
-
-    match rt.mode {
-        OutputMode::Csv => {
-            if rt.headers {
-                let hdr: Vec<String> = cols.iter().map(|c| escape_csv_value(&c.name)).collect();
-                writeln!(out, "{}", hdr.join(",")).map_err(sqlicon_rs::Error::Io)?;
-            }
-            while let Some(row) = stream.next().await? {
-                let mut cells = Vec::with_capacity(cols.len());
-                for i in 0..cols.len() {
-                    let v = format_cli_cell(&row, i, &rt.null_value).map_err(sqlicon_rs::Error::Io)?;
-                    cells.push(escape_csv_value(&v));
-                }
-                writeln!(out, "{}", cells.join(",")).map_err(sqlicon_rs::Error::Io)?;
-            }
-        }
-        OutputMode::Line => {
-            let max_name_len = cols.iter().map(|c| c.name.len()).max().unwrap_or(0);
-            let mut row_num = 0usize;
-            while let Some(row) = stream.next().await? {
-                if row_num > 0 {
-                    writeln!(out).map_err(sqlicon_rs::Error::Io)?;
-                }
-                for (i, col) in cols.iter().enumerate() {
-                    let v = format_cli_cell(&row, i, &rt.null_value).map_err(sqlicon_rs::Error::Io)?;
-                    writeln!(out, "{:>width$} = {}", col.name, v, width = max_name_len)
-                        .map_err(sqlicon_rs::Error::Io)?;
-                }
-                row_num += 1;
-            }
-        }
-        OutputMode::Json => {
-            writeln!(out, "[").map_err(sqlicon_rs::Error::Io)?;
-            let mut first = true;
-            while let Some(row) = stream.next().await? {
-                if !first {
-                    writeln!(out, ",").map_err(sqlicon_rs::Error::Io)?;
-                }
-                first = false;
-                write!(out, "  {{").map_err(sqlicon_rs::Error::Io)?;
-                for (i, col) in cols.iter().enumerate() {
-                    if i > 0 {
-                        write!(out, ", ").map_err(sqlicon_rs::Error::Io)?;
-                    }
-                    write!(out, "{}: ", escape_json_string(&col.name))
-                        .map_err(sqlicon_rs::Error::Io)?;
-                    if row.is_null(i) {
-                        write!(out, "null").map_err(sqlicon_rs::Error::Io)?;
-                    } else {
-                        let v = format_cli_cell(&row, i, &rt.null_value)
-                            .map_err(sqlicon_rs::Error::Io)?;
-                        write!(out, "{}", escape_json_string(&v))
-                            .map_err(sqlicon_rs::Error::Io)?;
-                    }
-                }
-                write!(out, "}}").map_err(sqlicon_rs::Error::Io)?;
-            }
-            if !first {
-                writeln!(out).map_err(sqlicon_rs::Error::Io)?;
-            }
-            writeln!(out, "]").map_err(sqlicon_rs::Error::Io)?;
-        }
-        OutputMode::Markdown => {
-            if rt.headers {
-                let hdr: Vec<String> = cols.iter().map(|c| escape_markdown_cell(&c.name)).collect();
-                writeln!(out, "| {} |", hdr.join(" | ")).map_err(sqlicon_rs::Error::Io)?;
-                let sep: Vec<&str> = cols.iter().map(|_| "---").collect();
-                writeln!(out, "| {} |", sep.join(" | ")).map_err(sqlicon_rs::Error::Io)?;
-            }
-            while let Some(row) = stream.next().await? {
-                let mut cells = Vec::with_capacity(cols.len());
-                for i in 0..cols.len() {
-                    let v = format_cli_cell(&row, i, &rt.null_value).map_err(sqlicon_rs::Error::Io)?;
-                    cells.push(escape_markdown_cell(&v));
-                }
-                writeln!(out, "| {} |", cells.join(" | ")).map_err(sqlicon_rs::Error::Io)?;
-            }
-        }
-        OutputMode::Aligned => {}
-    }
-
-    out.flush().map_err(sqlicon_rs::Error::Io)?;
-    Ok(())
+    let rows = renderer.finish(out)?;
+    out.flush()?;
+    Ok(rows)
 }
 
+/// Runs one SQL statement. It is prepared first and routed by what the server reports,
+/// like libsqli's `sqli_execute`: a statement with result rows (SELECT, or EXECUTE
+/// FUNCTION/PROCEDURE returning values) is fetched and rendered, anything else is executed.
+/// The output destination is opened only once the statement has succeeded this far, so a
+/// failing statement leaves `.once` pending. Result data goes to the output; row counts
+/// and timings go to stderr, so CSV and JSON output stays clean.
 async fn execute_statement(
     conn: &mut Connection,
     rt: &mut ShellRuntime,
     sql: &str,
 ) -> Result<(), sqlicon_rs::Error> {
     let trimmed = sql.trim();
-    if trimmed.is_empty() {
+    if is_blank_sql(trimmed) {
         return Ok(());
     }
 
     let start = Instant::now();
-    let mut writer = rt.get_writer().map_err(sqlicon_rs::Error::Io)?;
-
-    if is_query_sql(trimmed) {
-        if rt.mode == OutputMode::Aligned {
-            let res = conn.query(trimmed).await?;
-            let elapsed = start.elapsed();
-            render_result(&mut *writer, rt, &res).map_err(sqlicon_rs::Error::Io)?;
-            writer.flush().map_err(sqlicon_rs::Error::Io)?;
-            if rt.timer_on {
-                eprintln!("Run Time: {:0.3}s", elapsed.as_secs_f64());
-            }
-        } else {
-            let mut stream = conn.query_stream(trimmed).await?;
-            render_stream(&mut *writer, rt, &mut stream).await?;
-            let elapsed = start.elapsed();
-            if rt.timer_on {
-                eprintln!("Run Time: {:0.3}s", elapsed.as_secs_f64());
-            }
-        }
+    let stmt = conn.prepare(trimmed).await?;
+    let outcome = if stmt.is_query() {
+        run_query(conn, rt, &stmt)
+            .await
+            .map(|rows| format!("{rows} row(s)"))
     } else {
-        let result = conn.execute(trimmed).await?;
-        let elapsed = start.elapsed();
-        writeln!(writer, "{} row(s) affected", result.rows_affected)
-            .map_err(sqlicon_rs::Error::Io)?;
-        writer.flush().map_err(sqlicon_rs::Error::Io)?;
-        if rt.timer_on {
-            eprintln!("Run Time: {:0.3}s", elapsed.as_secs_f64());
-        }
+        conn.execute_stmt(&stmt, &[])
+            .await
+            .map(|result| format!("{} row(s) affected", result.rows_affected))
+    };
+    let closed = conn.close_statement(stmt.id()).await;
+    let summary = outcome?;
+    closed?;
+    eprintln!("{summary}");
+    if rt.timer_on {
+        eprintln!("Run Time: {:0.3}s", start.elapsed().as_secs_f64());
     }
-
     Ok(())
+}
+
+/// Opens a cursor on the prepared query, then the output, and renders the rows.
+async fn run_query(
+    conn: &mut Connection,
+    rt: &mut ShellRuntime,
+    stmt: &sqlicon_rs::PreparedStatement,
+) -> Result<u64, sqlicon_rs::Error> {
+    let mut stream = conn.query_stmt_stream(stmt, &[]).await?;
+    let mut writer = rt.get_writer()?;
+    render_stream(&mut *writer, rt, &mut stream).await
 }
 
 /// One unit of shell input: a dot command or a complete SQL statement.
@@ -1307,9 +1228,17 @@ fn handle_dot_command<'a>(
         }
         ".output" => {
             if arg.is_empty() || arg.eq_ignore_ascii_case("stdout") {
-                rt.output_path = None;
+                rt.output = None;
             } else {
-                rt.output_path = Some(arg.to_string());
+                match OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(arg)
+                {
+                    Ok(file) => rt.output = Some((arg.to_string(), file)),
+                    Err(e) => dot_error!(rt, "error: cannot open output file '{arg}': {e}"),
+                }
             }
         }
         ".once" => {
@@ -1377,7 +1306,11 @@ fn handle_dot_command<'a>(
             writeln!(writer, "bail={}", if rt.bail_on_error { "on" } else { "off" })?;
             writeln!(writer, "timer={}", if rt.timer_on { "on" } else { "off" })?;
             writeln!(writer, "nullvalue={}", rt.null_value)?;
-            writeln!(writer, "output={}", rt.output_path.as_deref().unwrap_or("stdout"))?;
+            writeln!(
+                writer,
+                "output={}",
+                rt.output.as_ref().map_or("stdout", |(path, _)| path.as_str())
+            )?;
             writeln!(writer, "once={}", rt.once_path.as_deref().unwrap_or("(none)"))?;
             writeln!(writer, "host={}", cp.hostname)?;
             writeln!(writer, "port={}", cp.service)?;
@@ -1631,7 +1564,9 @@ ORDER BY
                                 return Ok(false);
                             }
                         };
-                        let _ = render_result(&mut *writer, rt, &res);
+                        if let Err(e) = render_result(&mut *writer, rt, &res) {
+                            dot_error!(rt, "error: output failed: {e}");
+                        }
                     }
                     Err(e) => dot_error!(rt, "error: {e}"),
                 }
@@ -1789,7 +1724,9 @@ ORDER BY
                             return Ok(false);
                         }
                     };
-                    let _ = render_result(&mut *writer, rt, &res);
+                    if let Err(e) = render_result(&mut *writer, rt, &res) {
+                        dot_error!(rt, "error: output failed: {e}");
+                    }
                 }
                 Err(e) => dot_error!(rt, "error: {e}"),
             }
@@ -1805,7 +1742,9 @@ ORDER BY
                             return Ok(false);
                         }
                     };
-                    let _ = render_result(&mut *writer, rt, &res);
+                    if let Err(e) = render_result(&mut *writer, rt, &res) {
+                        dot_error!(rt, "error: output failed: {e}");
+                    }
                 }
                 Err(e) => dot_error!(rt, "error: {e}"),
             }

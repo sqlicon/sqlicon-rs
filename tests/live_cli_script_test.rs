@@ -121,3 +121,50 @@ fn quit_and_dot_command_errors() {
     assert_eq!(tail.status.code(), Some(0));
     assert!(stdout(&tail).contains("tail"));
 }
+
+#[test]
+fn output_routing_once_and_clean_csv() {
+    if !reachable() {
+        eprintln!("Skipping live CLI script test: server unreachable");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("sqlicon_cli_out_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let out_file = dir.join("out.txt");
+    let once_file = dir.join("once.txt");
+    let func = format!("zz_cli_f{}", std::process::id());
+    let script = format!(
+        "CREATE FUNCTION {func}() RETURNING INT; RETURN 42; END FUNCTION;\n\
+         EXECUTE FUNCTION {func}();\n\
+         DROP FUNCTION {func};\n\
+         /* leading comment */ SELECT 'commented' AS c FROM sysmaster:sysdual;\n\
+         .mode csv\n\
+         .output {out}\n\
+         SELECT 'one' AS a FROM sysmaster:sysdual;\n\
+         SELECT 'two' AS a FROM sysmaster:sysdual;\n\
+         .output stdout\n\
+         .once {once}\n\
+         SELECT * FROM no_such_table_xyz;\n\
+         SELECT 'oncevalue' AS o FROM sysmaster:sysdual;\n\
+         SELECT 'last' AS z FROM sysmaster:sysdual;\n",
+        out = out_file.display(),
+        once = once_file.display(),
+    );
+    let out = run(&script, true, &["--no-bail"]);
+    let text = stdout(&out);
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+    let (output_file, once_output) = (read(&out_file), read(&once_file));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Routed by the server's statement type, not the first keyword.
+    assert!(text.contains("42"), "EXECUTE FUNCTION lost its row: {text}");
+    assert!(text.contains("commented"), "{text}");
+    // `.output` keeps one file for both statements instead of truncating per statement.
+    assert_eq!(output_file, "a\none\na\ntwo\n");
+    // The failing statement left `.once` for the next one.
+    assert_eq!(once_output, "o\noncevalue\n");
+    // Stdout carries only data: no row counts between the CSV rows.
+    assert!(text.ends_with("z\nlast\n"), "{text}");
+    assert!(!text.contains("row(s)"), "{text}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 row(s)"));
+    assert_eq!(out.status.code(), Some(EXIT_SQL_ERROR));
+}
