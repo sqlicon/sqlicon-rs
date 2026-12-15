@@ -5207,7 +5207,7 @@ pub(crate) mod protocol_hardening_tests {
         assert_eq!(f.type_owner(), Some("informix"));
         assert_eq!(f.type_name(), Some("decimal"));
         assert_eq!(f.precision().unwrap(), 10);
-        assert_eq!(f.scale().unwrap(), 2);
+        assert_eq!(f.scale().unwrap(), Some(2));
     }
 
     #[tokio::test]

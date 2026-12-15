@@ -93,13 +93,13 @@ impl DescriptorField {
         Ok(decimal::decode_type(qual)?.precision)
     }
 
-    /// Returns the declared scale (`0..=32`, or `255` for floating scale) for `DECIMAL` and
-    /// `MONEY` fields.
+    /// Returns the declared scale (`0..=32`) of a `DECIMAL` or `MONEY` field, or `None` for
+    /// a floating-point `DECIMAL(p)` (libsqli reports `METADATA_UNAVAILABLE` there).
     ///
     /// # Errors
     /// - [`Error::TypeMismatch`] if the field is not `DECIMAL` or `MONEY`.
     /// - [`Error::Protocol`] if the wire qualifier is invalid.
-    pub fn scale(&self) -> Result<u8> {
+    pub fn scale(&self) -> Result<Option<u8>> {
         if !matches!(self.col_type, ColumnType::Decimal | ColumnType::Money) {
             return Err(Error::TypeMismatch {
                 expected: "DECIMAL or MONEY",
@@ -112,7 +112,8 @@ impl DescriptorField {
                 self.encoded_length
             ))
         })?;
-        Ok(decimal::decode_type(qual)?.scale)
+        let scale = decimal::decode_type(qual)?.scale;
+        Ok((scale != decimal::FLOATING_SCALE).then_some(scale))
     }
 
     /// Returns the declared [`TemporalRange`] for `DATETIME` and `INTERVAL` fields.
@@ -211,6 +212,15 @@ mod tests {
     use crate::types::datetime::TemporalField;
 
     #[test]
+    fn floating_decimal_has_no_scale() {
+        let cols = vec![ColumnInfo::new("f", ColumnType::Decimal, 0, 0x10FF, 0, 1)];
+        let snap = DescriptorSnapshot::from_columns(&cols, 9, false);
+        let field = snap.field(0).unwrap();
+        assert_eq!(field.precision().unwrap(), 16);
+        assert_eq!(field.scale().unwrap(), None);
+    }
+
+    #[test]
     fn descriptor_snapshot_exposes_precision_scale_and_temporal_range() {
         let dec_qual: u16 = (12 << 8) | 3;
         // DATETIME YEAR TO SECOND qualifier: len = (14 << 8) | (0 << 4) | 10 = 0x0E0A
@@ -230,7 +240,7 @@ mod tests {
 
         let f0 = snap.field(0).unwrap();
         assert_eq!(f0.precision().unwrap(), 12);
-        assert_eq!(f0.scale().unwrap(), 3);
+        assert_eq!(f0.scale().unwrap(), Some(3));
         assert!(matches!(
             f0.temporal_range(),
             Err(Error::TypeMismatch { .. })

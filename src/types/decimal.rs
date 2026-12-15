@@ -14,7 +14,8 @@ pub const DECIMAL_MAX_TEXT: usize = DECIMAL_MAX_DIGITS + 32;
 pub const DECIMAL_WIRE_CAPACITY: usize = 18;
 
 const MAX_PRECISION: u8 = 32;
-const FLOATING_SCALE: u8 = 255;
+/// Scale byte of a floating-point `DECIMAL(p)` qualifier.
+pub(crate) const FLOATING_SCALE: u8 = 255;
 const EXPONENT_BIAS: i32 = 64;
 const POSITIVE_FLAG: u8 = 128;
 const EXPONENT_MIN: i64 = -64;
