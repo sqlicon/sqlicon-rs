@@ -25,6 +25,7 @@ use crate::transport::SqliStream;
 use crate::transport::stream::{env_bool, resolve_io_timeout};
 use crate::types::column_type::ColumnType;
 use bytes::{BufMut, BytesMut};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tracing::{debug, info, trace, warn};
@@ -79,6 +80,10 @@ fn merge_protocol_capabilities(
         ..protocols
     }
 }
+
+/// `SQ_SFETCH` direction for sequential forward fetching (libsqli `sqli_send_scroll_fetch`
+/// with scroll type 1).
+const SFETCH_NEXT: u16 = 1;
 
 /// Enables strict protocol mode at connect time, as libsqli's `SQLI_STRICT_PROTOCOL`.
 const STRICT_PROTOCOL_ENV: &str = "SQLI_STRICT_PROTOCOL";
@@ -276,6 +281,14 @@ pub struct Connection {
     /// attempt has touched it. Persists for the connection's whole lifetime so a discarded
     /// connection can never be re-pinned by a later cancel operation.
     lifecycle: Arc<AtomicU8>,
+    /// Statements whose cursor this connection opened and has not closed yet, with the
+    /// holdability the cursor was opened with (libsqli `cursor_open` plus its commit/rollback
+    /// epochs): a commit closes non-hold cursors, a rollback closes all of them.
+    open_cursors: HashMap<u16, CursorHoldability>,
+    /// Statements once opened with `SQ_SCROLL`: the server keeps that cursor type for the
+    /// statement and rejects a later plain OPEN with -285, so they are always reopened
+    /// scrollable.
+    scroll_statements: HashSet<u16>,
 }
 
 /// Cursor holdability across transaction commit (`sqli_cursor_holdability`).
@@ -546,6 +559,8 @@ impl Connection {
                 lo_create_fphandle: 0,
                 lo_create_dbname: String::new(),
                 lifecycle: Arc::new(AtomicU8::new(0)),
+                open_cursors: HashMap::new(),
+                scroll_statements: HashSet::new(),
             };
 
             // First turn for DBOPEN (reads DBOPEN_FLAGS, COMMAND, DONE, COST, etc. up to EOT).
@@ -580,6 +595,8 @@ impl Connection {
             lo_create_fphandle: 0,
             lo_create_dbname: String::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
+            open_cursors: HashMap::new(),
+            scroll_statements: HashSet::new(),
         })
     }
 
@@ -642,9 +659,15 @@ impl Connection {
                 self.in_transaction = true;
                 self.state = ConnectionState::InTransaction;
             }
-            STMT_COMMIT_WORK | STMT_ROLLBACK_WORK => {
+            STMT_COMMIT_WORK => {
                 self.in_transaction = false;
                 self.state = ConnectionState::Ready;
+                self.forget_cursors_closed_by(STMT_COMMIT_WORK);
+            }
+            STMT_ROLLBACK_WORK => {
+                self.in_transaction = false;
+                self.state = ConnectionState::Ready;
+                self.forget_cursors_closed_by(STMT_ROLLBACK_WORK);
             }
             _ => {}
         }
@@ -1887,12 +1910,23 @@ impl Connection {
     /// # Arguments
     /// * `stmt` - Reference to a [`PreparedStatement`] obtained from [`prepare`](Self::prepare).
     /// * `params` - Slice of [`crate::statement::ParameterValue`] arguments to bind.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] for a statement that produces result rows (a SELECT or
+    /// a routine call returning values); the server rejects `SQ_EXECUTE` for those (-260,
+    /// -684), so use [`query_stmt`](Self::query_stmt) or a stream instead. Otherwise returns
+    /// any error from binding, execution, or server communication.
     pub async fn execute_stmt(
         &mut self,
         stmt: &PreparedStatement,
         params: &[crate::statement::ParameterValue],
     ) -> Result<ExecuteResult> {
         self.ensure_not_discarded()?;
+        if stmt.is_query() {
+            return Err(Error::InvalidState(
+                "execute_stmt cannot run a statement that returns rows; use query_stmt".into(),
+            ));
+        }
         self.autobegin_if_needed(stmt.statement_type()).await?;
 
         self.send_execute_group(stmt, params).await?;
@@ -1962,32 +1996,13 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
     ) -> Result<QueryResult> {
         self.ensure_not_discarded()?;
+        self.close_cursor_if_open(stmt.id()).await?;
         self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
-        // 1. If parameters are present, send SQ_ID + SQ_BIND + paramCount + params + SQ_EOT
         self.bind_cursor_params(stmt, params).await?;
-
-        // 2. Open cursor
-        let curname = b"_ifxc000000000000";
-        let mut open_pkt = BytesMut::with_capacity(32);
-        open_pkt.put_u16(Opcode::Id as u16);
-        open_pkt.put_u16(stmt_id);
-        open_pkt.put_u16(Opcode::Curname as u16);
-        open_pkt.put_u16(curname.len() as u16);
-        open_pkt.put_slice(curname);
-        if curname.len() % 2 != 0 {
-            open_pkt.put_u8(0);
-        }
-        open_pkt.put_u16(Opcode::Open as u16);
-        open_pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&open_pkt).await?;
-        self.stream.flush().await?;
-
-        // Receive OPEN ack turn
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
+        self.open_cursor(stmt_id, false).await?;
 
         // 3. Fetch rows loop
         let mut all_rows = Vec::new();
@@ -1998,17 +2013,7 @@ impl Connection {
         loop {
             let prev_count = all_rows.len();
 
-            let fetch_bufsize = self.effective_fetch_buf_size();
-            let mut fetch_pkt = BytesMut::with_capacity(16);
-            fetch_pkt.put_u16(Opcode::Id as u16);
-            fetch_pkt.put_u16(stmt_id);
-            fetch_pkt.put_u16(Opcode::Nfetch as u16);
-            fetch_pkt.put_u32(fetch_bufsize);
-            fetch_pkt.put_u16(0);
-            fetch_pkt.put_u16(Opcode::Eot as u16);
-
-            self.stream.write_all(&fetch_pkt).await?;
-            self.stream.flush().await?;
+            self.send_forward_fetch(stmt_id, prev_count).await?;
 
             let mut turn = TurnResult::default();
             turn.columns = columns.clone();
@@ -2053,27 +2058,7 @@ impl Connection {
         let columns = stmt.columns_unchecked().to_vec();
 
         // 1. Open cursor
-        let curname = b"_ifxc000000000000";
-        let mut open_pkt = BytesMut::with_capacity(32);
-        open_pkt.put_u16(Opcode::Id as u16);
-        open_pkt.put_u16(stmt_id);
-        open_pkt.put_u16(Opcode::Curname as u16); // 3
-        open_pkt.put_u16(curname.len() as u16);
-        open_pkt.put_slice(curname);
-        if curname.len() % 2 != 0 {
-            open_pkt.put_u8(0);
-        }
-        if self.cursor_holdability == CursorHoldability::HoldOverCommit {
-            open_pkt.put_u16(Opcode::Hold as u16);
-        }
-        open_pkt.put_u16(Opcode::Open as u16); // 6
-        open_pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&open_pkt).await?;
-        self.stream.flush().await?;
-
-        // Receive OPEN ack turn
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
+        self.open_cursor(stmt_id, false).await?;
 
         // 2. Fetch rows loop
         let mut all_rows = Vec::new();
@@ -2142,24 +2127,7 @@ impl Connection {
         let columns = stmt.columns_unchecked().to_vec();
 
         // 1. Open cursor
-        let curname = b"_ifxc000000000000";
-        let mut open_pkt = BytesMut::with_capacity(32);
-        open_pkt.put_u16(Opcode::Id as u16);
-        open_pkt.put_u16(stmt_id);
-        open_pkt.put_u16(Opcode::Curname as u16);
-        open_pkt.put_u16(curname.len() as u16);
-        open_pkt.put_slice(curname);
-        if curname.len() % 2 != 0 {
-            open_pkt.put_u8(0);
-        }
-        open_pkt.put_u16(Opcode::Open as u16);
-        open_pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&open_pkt).await?;
-        self.stream.flush().await?;
-
-        // Receive OPEN ack turn
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
+        self.open_cursor(stmt_id, false).await?;
 
         Ok(crate::result::RowStream::new(self, stmt_id, columns))
     }
@@ -2178,50 +2146,29 @@ impl Connection {
         params: &[crate::statement::ParameterValue],
     ) -> Result<crate::result::RowStream<'a>> {
         self.ensure_not_discarded()?;
+        self.close_cursor_if_open(stmt.id()).await?;
         self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
 
         self.bind_cursor_params(stmt, params).await?;
 
-        let curname = b"_ifxc000000000000";
-        let cur_len = u16::try_from(curname.len())
-            .map_err(|_| Error::OutOfRange("cursor name exceeds u16 wire limit".into()))?;
-        let mut open_pkt = BytesMut::with_capacity(32);
-        open_pkt.put_u16(Opcode::Id as u16);
-        open_pkt.put_u16(stmt_id);
-        open_pkt.put_u16(Opcode::Curname as u16);
-        open_pkt.put_u16(cur_len);
-        open_pkt.put_slice(curname);
-        if curname.len() % 2 != 0 {
-            open_pkt.put_u8(0);
-        }
-        open_pkt.put_u16(Opcode::Open as u16);
-        open_pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&open_pkt).await?;
-        self.stream.flush().await?;
-
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
+        self.open_cursor(stmt_id, false).await?;
 
         Ok(crate::result::RowStream::with_ownership(
             self, stmt_id, columns, false,
         ))
     }
 
-    /// Fetches a batch of rows from an open cursor.
-    pub(crate) async fn fetch_turn(&mut self, stmt_id: u16, columns: &[crate::result::ColumnInfo]) -> Result<TurnResult> {
-        let fetch_bufsize = self.effective_fetch_buf_size();
-        let mut fetch_pkt = BytesMut::with_capacity(16);
-        fetch_pkt.put_u16(Opcode::Id as u16);
-        fetch_pkt.put_u16(stmt_id);
-        fetch_pkt.put_u16(Opcode::Nfetch as u16);
-        fetch_pkt.put_u32(fetch_bufsize);
-        fetch_pkt.put_u16(0); // array_size = 0
-        fetch_pkt.put_u16(Opcode::Eot as u16);
-
-        self.stream.write_all(&fetch_pkt).await?;
-        self.stream.flush().await?;
+    /// Fetches the next batch of rows from an open cursor; `fetched` is the number of rows
+    /// this cursor has delivered so far.
+    pub(crate) async fn fetch_turn(
+        &mut self,
+        stmt_id: u16,
+        columns: &[crate::result::ColumnInfo],
+        fetched: usize,
+    ) -> Result<TurnResult> {
+        self.send_forward_fetch(stmt_id, fetched).await?;
 
         let mut turn = TurnResult::default();
         turn.columns = columns.to_vec();
@@ -2234,6 +2181,34 @@ impl Connection {
         // `sqli_fetchblob_materialize` when the result set contains legacy LOB columns.
         self.materialize_lob_columns(stmt_id, &mut turn.rows).await?;
         Ok(turn)
+    }
+
+    /// Requests the next rows of an open cursor. A statement opened scrollable only accepts
+    /// `SQ_SFETCH` (`SQ_NFETCH` fails with -285), so it is fetched forward the way libsqli
+    /// does for scroll cursors: `SQ_SFETCH` direction 1 from row `fetched + 1`. Otherwise
+    /// `SQ_NFETCH` is sent.
+    async fn send_forward_fetch(&mut self, stmt_id: u16, fetched: usize) -> Result<()> {
+        let fetch_bufsize = self.effective_fetch_buf_size();
+        let mut pkt = BytesMut::with_capacity(20);
+        pkt.put_u16(Opcode::Id as u16);
+        pkt.put_u16(stmt_id);
+        if self.scroll_statements.contains(&stmt_id) {
+            let next_row = fetched
+                .checked_add(1)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| Error::OutOfRange("scroll cursor row index exceeds i32".into()))?;
+            pkt.put_u16(Opcode::Sfetch as u16);
+            pkt.put_u16(SFETCH_NEXT);
+            pkt.put_i32(next_row);
+            pkt.put_u32(fetch_bufsize);
+        } else {
+            pkt.put_u16(Opcode::Nfetch as u16);
+            pkt.put_u32(fetch_bufsize);
+            pkt.put_u16(0); // array_size = 0
+        }
+        pkt.put_u16(Opcode::Eot as u16);
+        self.stream.write_all(&pkt).await?;
+        self.stream.flush().await
     }
 
     /// Sends one positioned fetch (`SQ_SFETCH`) and returns the resulting batch.
@@ -2279,31 +2254,84 @@ impl Connection {
     ///
     /// Mirrors `libsqli`'s `sqli_send_open` (`sqli_protocol_write.c:156-202`): when
     /// `scrollable` is set, a bare `SQ_SCROLL` (opcode 24, no payload) is inserted between
-    /// the `SQ_CURNAME` header and `SQ_OPEN`. Cursor holdability across commit (`SQ_HOLD`)
-    /// is out of scope here and never sent.
+    /// the `SQ_CURNAME` header and `SQ_OPEN`; `SQ_HOLD` follows the cursor holdability. A
+    /// statement once opened scrollable is always reopened scrollable, since the server
+    /// keeps that cursor type for it.
     async fn open_cursor(&mut self, stmt_id: u16, scrollable: bool) -> Result<()> {
-        let curname = b"_ifxc000000000000";
-        let mut open_pkt = BytesMut::with_capacity(32);
-        open_pkt.put_u16(Opcode::Id as u16);
-        open_pkt.put_u16(stmt_id);
-        open_pkt.put_u16(Opcode::Curname as u16);
-        open_pkt.put_u16(curname.len() as u16);
-        open_pkt.put_slice(curname);
-        if curname.len() % 2 != 0 {
-            open_pkt.put_u8(0);
-        }
         if scrollable {
-            open_pkt.put_u16(Opcode::Scroll as u16);
+            self.scroll_statements.insert(stmt_id);
         }
-        open_pkt.put_u16(Opcode::Open as u16);
-        open_pkt.put_u16(Opcode::Eot as u16);
-
+        let scrollable = self.scroll_statements.contains(&stmt_id);
+        let open_pkt = self.encode_open(stmt_id, scrollable)?;
         self.stream.write_all(&open_pkt).await?;
         self.stream.flush().await?;
+        // Marked before the reply is read, as in libsqli, so a failed OPEN is closed again.
+        self.open_cursors.insert(stmt_id, self.cursor_holdability);
 
-        // Receive OPEN ack turn.
-        let _ = self.dispatch_turn(TurnResult::default()).await?;
+        if let Err(err) = self.dispatch_turn(TurnResult::default()).await {
+            if matches!(err, Error::Server { .. })
+                && let Err(close_err) = self.close_cursor_if_open(stmt_id).await
+            {
+                debug!("closing cursor {stmt_id} after a failed OPEN failed: {close_err}");
+            }
+            return Err(err);
+        }
         Ok(())
+    }
+
+    /// Encodes `SQ_ID <id> SQ_CURNAME <name> [SQ_SCROLL] [SQ_HOLD] SQ_OPEN SQ_EOT` as libsqli's
+    /// `sqli_send_open` does; `SQ_HOLD` follows the connection's cursor holdability.
+    fn encode_open(&self, stmt_id: u16, scrollable: bool) -> Result<BytesMut> {
+        let curname = b"_ifxc000000000000";
+        let cur_len = u16::try_from(curname.len())
+            .map_err(|_| Error::OutOfRange("cursor name exceeds u16 wire limit".into()))?;
+        let mut pkt = BytesMut::with_capacity(32);
+        pkt.put_u16(Opcode::Id as u16);
+        pkt.put_u16(stmt_id);
+        pkt.put_u16(Opcode::Curname as u16);
+        pkt.put_u16(cur_len);
+        pkt.put_slice(curname);
+        if curname.len() % 2 != 0 {
+            pkt.put_u8(0);
+        }
+        if scrollable {
+            pkt.put_u16(Opcode::Scroll as u16);
+        }
+        if self.cursor_holdability == CursorHoldability::HoldOverCommit {
+            pkt.put_u16(Opcode::Hold as u16);
+        }
+        pkt.put_u16(Opcode::Open as u16);
+        pkt.put_u16(Opcode::Eot as u16);
+        Ok(pkt)
+    }
+
+    /// Closes the statement's cursor if this connection still has it open, before the
+    /// statement is executed again (libsqli `sqli_stmt_close_cursor_if_open`). Reopening an
+    /// open cursor fails with -586 in ANSI-mode databases. A server rejection of the close is
+    /// logged and ignored; the following OPEN reports any real problem.
+    async fn close_cursor_if_open(&mut self, stmt_id: u16) -> Result<()> {
+        if self.open_cursors.remove(&stmt_id).is_none() {
+            return Ok(());
+        }
+        match self.send_stmt_control(stmt_id, Opcode::Close).await {
+            Ok(()) => Ok(()),
+            Err(err @ Error::Server { .. }) => {
+                debug!("SQ_CLOSE before reopening cursor {stmt_id} rejected: {err}");
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Drops the bookkeeping of cursors the server closed by itself: a commit closes cursors
+    /// not opened `WITH HOLD`, a rollback closes all of them.
+    fn forget_cursors_closed_by(&mut self, statement_type: u16) {
+        if statement_type == STMT_ROLLBACK_WORK {
+            self.open_cursors.clear();
+        } else {
+            self.open_cursors
+                .retain(|_, holdability| *holdability == CursorHoldability::HoldOverCommit);
+        }
     }
 
     /// Prepares `sql` and opens a scrollable cursor on it, returning a [`ScrollCursor`] for
@@ -2345,6 +2373,7 @@ impl Connection {
                 "query_stmt_scrollable requires a statement that produces result rows".into(),
             ));
         }
+        self.close_cursor_if_open(stmt.id()).await?;
         self.autobegin_if_needed(stmt.statement_type()).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
@@ -2352,7 +2381,9 @@ impl Connection {
         self.bind_cursor_params(stmt, params).await?;
 
         self.open_cursor(stmt_id, true).await?;
-        Ok(crate::result::ScrollCursor::new(self, stmt_id, columns))
+        Ok(crate::result::ScrollCursor::with_ownership(
+            self, stmt_id, columns, false,
+        ))
     }
 
     /// Prepares `sql`, retrying transient retryable errors up to `max_retries` times with
@@ -2484,6 +2515,7 @@ impl Connection {
     /// Returns an I/O or protocol error from the exchange, or the server error if the
     /// server rejects the close.
     pub async fn close_cursor(&mut self, stmt_id: u16) -> Result<()> {
+        self.open_cursors.remove(&stmt_id);
         self.send_stmt_control(stmt_id, Opcode::Close).await
     }
 
@@ -2499,6 +2531,8 @@ impl Connection {
     /// Returns an I/O or protocol error from either exchange, or the server error if the
     /// server rejects the release.
     pub async fn close_statement(&mut self, stmt_id: u16) -> Result<()> {
+        self.open_cursors.remove(&stmt_id);
+        self.scroll_statements.remove(&stmt_id);
         match self.send_stmt_control(stmt_id, Opcode::Close).await {
             Ok(()) => {}
             Err(err @ Error::Server { .. }) => {
@@ -2589,6 +2623,7 @@ impl Connection {
         let _ = self.dispatch_turn(TurnResult::default()).await?;
         self.in_transaction = false;
         self.state = ConnectionState::Ready;
+        self.forget_cursors_closed_by(STMT_COMMIT_WORK);
         Ok(())
     }
 
@@ -2613,6 +2648,7 @@ impl Connection {
         let _ = self.dispatch_turn(TurnResult::default()).await?;
         self.in_transaction = false;
         self.state = ConnectionState::Ready;
+        self.forget_cursors_closed_by(STMT_ROLLBACK_WORK);
         Ok(())
     }
 
@@ -3852,6 +3888,8 @@ pub(crate) mod protocol_hardening_tests {
             lo_create_fphandle: -1,
             lo_create_dbname: String::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
+            open_cursors: HashMap::new(),
+            scroll_statements: HashSet::new(),
         }
     }
 
@@ -4301,6 +4339,85 @@ pub(crate) mod protocol_hardening_tests {
 
         let err = turn_with_leading_opcode(true, 500).await.unwrap_err();
         assert!(matches!(err, Error::Protocol(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn prepared_cursor_open_carries_hold_flag() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.set_cursor_holdability(CursorHoldability::HoldOverCommit);
+        let stmt = PreparedStatement::new(9, STMT_SELECT, 0, Vec::new());
+
+        let server = tokio::spawn(async move {
+            // SQ_ID id SQ_CURNAME len "_ifxc000000000000" pad SQ_HOLD SQ_OPEN SQ_EOT
+            let mut open = [0u8; 32];
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                server_io.read_exact(&mut open),
+            )
+            .await
+            .expect("OPEN without SQ_HOLD is shorter")
+            .unwrap();
+            let eot = (Opcode::Eot as u16).to_be_bytes();
+            server_io.write_all(&eot).await.unwrap();
+            (open, server_io)
+        });
+        let stream = conn.query_stmt_stream(&stmt, &[]).await;
+        let (open, _server_io) = server.await.unwrap();
+        assert!(stream.is_ok());
+        assert_eq!(
+            open[26..],
+            [0, Opcode::Hold as u8, 0, Opcode::Open as u8, 0, 12]
+        );
+    }
+
+    #[tokio::test]
+    async fn reexecuting_a_statement_closes_its_open_cursor_first() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        let stmt = PreparedStatement::new(9, STMT_SELECT, 0, Vec::new());
+        let eot = (Opcode::Eot as u16).to_be_bytes();
+
+        let server = tokio::spawn(async move {
+            let limit = std::time::Duration::from_secs(2);
+            let mut open = [0u8; 30];
+            server_io.read_exact(&mut open).await.unwrap();
+            server_io.write_all(&eot).await.unwrap();
+            // Second execution: SQ_ID 9 SQ_CLOSE SQ_EOT must come before the new OPEN.
+            let mut close = [0u8; 8];
+            server_io.read_exact(&mut close).await.unwrap();
+            server_io.write_all(&eot).await.unwrap();
+            tokio::time::timeout(limit, server_io.read_exact(&mut open))
+                .await
+                .expect("no OPEN after the CLOSE")
+                .unwrap();
+            server_io.write_all(&eot).await.unwrap();
+            (close, open, server_io)
+        });
+        drop(conn.query_stmt_stream(&stmt, &[]).await.unwrap());
+        drop(conn.query_stmt_stream(&stmt, &[]).await.unwrap());
+        let (close, open, _server_io) = server.await.unwrap();
+        assert_eq!(close, [0, 4, 0, 9, 0, Opcode::Close as u8, 0, 12]);
+        assert_eq!(open[..6], [0, 4, 0, 9, 0, Opcode::Curname as u8]);
+    }
+
+    #[tokio::test]
+    async fn commit_forgets_only_cursors_without_hold() {
+        let (client_io, _server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        conn.open_cursors
+            .insert(1, CursorHoldability::CloseAtCommit);
+        conn.open_cursors
+            .insert(2, CursorHoldability::HoldOverCommit);
+        conn.track_transaction_statement(STMT_COMMIT_WORK);
+        assert_eq!(
+            conn.open_cursors.keys().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+        conn.track_transaction_statement(STMT_ROLLBACK_WORK);
+        assert!(conn.open_cursors.is_empty());
     }
 
     #[test]

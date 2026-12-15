@@ -44,10 +44,24 @@ pub struct ScrollCursor<'a> {
     /// (before-first or after-last -- see `at_after_last` to tell them apart).
     position: i64,
     at_after_last: bool,
+    /// Whether closing the cursor also releases the statement (it was prepared for this
+    /// cursor) or only closes the cursor (the caller owns the prepared statement).
+    owns_statement: bool,
 }
 
 impl<'a> ScrollCursor<'a> {
     pub(crate) fn new(conn: &'a mut Connection, stmt_id: u16, columns: Vec<ColumnInfo>) -> Self {
+        Self::with_ownership(conn, stmt_id, columns, true)
+    }
+
+    /// Creates a cursor; with `owns_statement == false` [`close`](Self::close) keeps the
+    /// caller's prepared statement and only closes the cursor.
+    pub(crate) fn with_ownership(
+        conn: &'a mut Connection,
+        stmt_id: u16,
+        columns: Vec<ColumnInfo>,
+        owns_statement: bool,
+    ) -> Self {
         Self {
             conn: Some(conn),
             stmt_id,
@@ -56,6 +70,7 @@ impl<'a> ScrollCursor<'a> {
             rows_start: 0,
             position: 0,
             at_after_last: false,
+            owns_statement,
         }
     }
 
@@ -235,10 +250,19 @@ impl<'a> ScrollCursor<'a> {
         Ok(self.current())
     }
 
-    /// Closes the underlying cursor and deallocates statement resources on the server.
+    /// Closes the underlying cursor and, if the statement was prepared for this cursor
+    /// ([`Connection::query_scrollable`]), releases it on the server. A cursor from
+    /// [`Connection::query_stmt_scrollable`] keeps the caller's statement prepared.
+    ///
+    /// # Errors
+    /// Returns any I/O, protocol, or server error from closing the cursor/statement.
     pub async fn close(&mut self) -> Result<()> {
         if let Some(conn) = self.conn.take() {
-            conn.close_statement(self.stmt_id).await?;
+            if self.owns_statement {
+                conn.close_statement(self.stmt_id).await?;
+            } else {
+                conn.close_cursor(self.stmt_id).await?;
+            }
         }
         Ok(())
     }

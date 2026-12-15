@@ -17,6 +17,8 @@ pub struct RowStream<'a> {
     columns: Vec<ColumnInfo>,
     buffered_rows: VecDeque<Row>,
     done: bool,
+    /// Rows received from the server so far (start row of the next scroll-cursor fetch).
+    fetched: usize,
     /// When `true` (`query_stream`), closing releases the statement handle too; when `false`
     /// (`query_stmt_stream`), closing only closes the cursor so the caller can reuse the
     /// prepared statement.
@@ -44,6 +46,7 @@ impl<'a> RowStream<'a> {
             columns,
             buffered_rows: VecDeque::new(),
             done: false,
+            fetched: 0,
             owns_statement,
         }
     }
@@ -73,7 +76,10 @@ impl<'a> RowStream<'a> {
             None => return Ok(None),
         };
 
-        let turn = conn.fetch_turn(self.stmt_id, &self.columns).await?;
+        let turn = conn
+            .fetch_turn(self.stmt_id, &self.columns, self.fetched)
+            .await?;
+        self.fetched = self.fetched.saturating_add(turn.rows.len());
 
         if turn.saw_done || turn.rows.is_empty() {
             self.done = true;
