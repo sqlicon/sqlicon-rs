@@ -251,14 +251,32 @@ impl CancelOperation {
         Ok(true)
     }
 
-    /// Unregisters without discarding the connection: used when sending the bind/execute bytes
-    /// itself failed before the EXECUTE group was ever completed, so no ambiguous in-flight DML
-    /// exists on the wire and the connection can be safely reused.
+    /// Unregisters without discarding the connection: used when the request could not even be
+    /// encoded, so nothing was written and the connection can be safely reused. A failed
+    /// write goes through [`finish`](Self::finish) with `discard` instead.
     pub(crate) fn abort_unregistered(&self) {
         let mut inner = lock_inner(&self.inner);
         if let Some(reg) = inner.registered.take() {
             reg.lifecycle.fetch_and(!LC_PINNED, Ordering::SeqCst);
         }
+        inner.state = OpState::Terminal;
+    }
+
+    /// Ends a registered operation whose call was dropped mid-flight: the request may be
+    /// partly sent or its reply unread, so the connection is discarded, the pin released, and
+    /// the raw handle forgotten so a later [`CancelRequester::request`] touches no socket.
+    /// A no-op once the call finished or was aborted.
+    pub(crate) fn abandon(&self) {
+        let mut inner = lock_inner(&self.inner);
+        let Some(reg) = inner.registered.take() else {
+            return;
+        };
+        reg.lifecycle.fetch_or(LC_DISCARDED, Ordering::SeqCst);
+        reg.lifecycle.fetch_and(!LC_PINNED, Ordering::SeqCst);
+        inner.snapshot.connection_discarded = true;
+        inner.snapshot.outcome = CancelOutcome::Unknown;
+        inner.snapshot.operation_error =
+            Some("cancelable call was dropped before it completed".into());
         inner.state = OpState::Terminal;
     }
 

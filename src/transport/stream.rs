@@ -585,6 +585,11 @@ impl SqliStream {
     }
 
     #[cfg(all(test, unix))]
+    pub(crate) fn from_tcp_stream(stream: TcpStream) -> Self {
+        Self::new(InnerStream::Tcp(stream), DEFAULT_IO_TIMEOUT)
+    }
+
+    #[cfg(all(test, unix))]
     pub(crate) fn set_io_timeout_for_test(&mut self, io_timeout: Duration) {
         self.io_timeout = io_timeout;
     }

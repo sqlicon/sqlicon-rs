@@ -151,6 +151,16 @@ async fn pam_handshake(stream: &mut SqliStream, password: &str) -> Result<()> {
 /// Informix 14.10).
 const PAM_ACCEPT_EOT_WAIT_MS: u64 = 1000;
 
+/// Abandons a registered [`CancelOperation`] if the cancelable call is dropped before it
+/// finished; a no-op once the call reached `finish`/`abort_unregistered`.
+struct AbandonOnDrop<'a>(&'a CancelOperation);
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
 /// Largest tuple accepted from the server (libsqli `SQLI_MAX_TUPLE_BYTES`).
 const MAX_TUPLE_BYTES: usize = 64 * 1024 * 1024;
 /// Largest DESCRIBE column-name block accepted (libsqli `SQLI_DESCRIPTOR_MAX_BYTES`).
@@ -1850,6 +1860,26 @@ impl Connection {
         self.stream.flush().await
     }
 
+    /// Encodes the execute group sent by [`send_execute_group`](Self::send_execute_group) for
+    /// parameters that need no LOB streaming.
+    fn encode_execute_group(
+        &self,
+        stmt: &PreparedStatement,
+        params: &[crate::statement::ParameterValue],
+    ) -> Result<BytesMut> {
+        let mut group = if params.is_empty() {
+            let mut head = BytesMut::with_capacity(8);
+            head.put_u16(Opcode::Id as u16);
+            head.put_u16(stmt.id());
+            head
+        } else {
+            self.encode_bind(stmt, params)?
+        };
+        group.put_u16(Opcode::Execute as u16);
+        group.put_u16(Opcode::Eot as u16);
+        Ok(group)
+    }
+
     /// Reads the reply to an execute group: the turn ends only once `SQ_DONE` (or an error)
     /// arrived, then optional trailing reply groups are drained (libsqli
     /// `sqli_stmt_receive_execute_result`).
@@ -2990,7 +3020,16 @@ impl Connection {
     /// Returns `Err` only for a precondition failure before the cancel operation was ever
     /// registered (no SQL was sent in that case). Once registered, this returns `Ok(snapshot)`
     /// regardless of whether the DML succeeded, was interrupted, or failed -- inspect
-    /// [`CancelSnapshot::outcome`] to tell those apart.
+    /// [`CancelSnapshot::outcome`] to tell those apart. A failed send also ends there, with
+    /// outcome `Unknown` and the connection discarded.
+    ///
+    /// Dropping the returned future before it completes (for example under a timeout)
+    /// discards the connection and makes the operation terminal with outcome `Unknown`;
+    /// later requests no longer touch the socket.
+    ///
+    /// # Errors
+    /// Returns [`Error::Unsupported`] or [`Error::InvalidState`] for unmet preconditions and
+    /// any error from encoding the parameters; nothing was sent in those cases.
     pub async fn execute_stmt_cancelable(
         &mut self,
         stmt: &PreparedStatement,
@@ -3038,44 +3077,27 @@ impl Connection {
             return Ok(operation.snapshot()?);
         }
 
-        let stmt_id = stmt.id();
+        // Until finish() runs, dropping this future (e.g. a timeout around the call) must not
+        // leave the connection pinned or the requester holding the raw socket handle.
+        let _abandon_guard = AbandonOnDrop(operation);
 
-        if !params.is_empty() {
-            let mut bind_pkt = BytesMut::with_capacity(32 + params.len() * 16);
-            bind_pkt.put_u16(Opcode::Id as u16);
-            bind_pkt.put_u16(stmt_id);
-            bind_pkt.put_u16(Opcode::Bind as u16);
-            bind_pkt.put_u16(params.len() as u16);
-            for (i, p) in params.iter().enumerate() {
-                if let Err(e) =
-                    p.encode_bind_entry(&mut bind_pkt, Some(&self.params.db_locale), stmt.param_server_type(i))
-                {
-                    operation.abort_unregistered();
-                    return Err(e);
-                }
-            }
-            // No SQ_EOT here: BIND and EXECUTE travel as one group, as in libsqli.
-            if let Err(e) = self.stream.write_all(&bind_pkt).await.and(Ok(())) {
+        // Encode the whole group before writing, so an encoding error leaves nothing on the
+        // wire and the connection reusable.
+        let group = match self.encode_execute_group(stmt, params) {
+            Ok(group) => group,
+            Err(e) => {
                 operation.abort_unregistered();
                 return Err(e);
             }
-        }
-
-        let mut exec_pkt = BytesMut::with_capacity(8);
-        if params.is_empty() {
-            exec_pkt.put_u16(Opcode::Id as u16);
-            exec_pkt.put_u16(stmt_id);
-        }
-        exec_pkt.put_u16(Opcode::Execute as u16);
-        exec_pkt.put_u16(Opcode::Eot as u16);
-
-        if let Err(e) = self.stream.write_all(&exec_pkt).await {
-            operation.abort_unregistered();
-            return Err(e);
-        }
-        if let Err(e) = self.stream.flush().await {
-            operation.abort_unregistered();
-            return Err(e);
+        };
+        let sent = match self.stream.write_all(&group).await {
+            Ok(()) => self.stream.flush().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
+            // Part of the group may have reached the server: its state is unknown, so the
+            // connection is discarded (libsqli reports SQLI_CANCEL_OUTCOME_UNKNOWN here).
+            return Ok(operation.finish(CancelOutcome::Unknown, true, Some(e.to_string())));
         }
 
         // From this point on, a cancel request fires the OOB interrupt immediately. If a
@@ -3910,6 +3932,7 @@ mod generated_serial_tests {
 #[cfg(all(test, unix))]
 pub(crate) mod protocol_hardening_tests {
     use super::*;
+    use crate::connection::cancel::{CancelDisposition, LC_PINNED};
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
 
@@ -4465,6 +4488,64 @@ pub(crate) mod protocol_hardening_tests {
         );
         conn.track_transaction_statement(STMT_ROLLBACK_WORK);
         assert!(conn.open_cursors.is_empty());
+    }
+
+    /// A mock connection over loopback TCP (cancellation requires TCP) and its server end.
+    async fn make_tcp_mock_connection() -> (Connection, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (unused, _) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(unused, ConnectParams::default(), true);
+        conn.stream = SqliStream::from_tcp_stream(client);
+        (conn, server)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_cancelable_execute_unpins_and_discards() {
+        let (mut conn, _server) = make_tcp_mock_connection().await;
+        let stmt = PreparedStatement::new(9, STMT_INSERT, 0, Vec::new());
+        let operation = CancelOperation::new();
+        let requester = operation.requester();
+
+        // The server never answers; the timeout drops the in-flight call.
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            conn.execute_stmt_cancelable(&stmt, &[], &operation),
+        )
+        .await;
+        assert!(res.is_err(), "the call should still have been waiting");
+
+        assert_eq!(conn.lifecycle.load(Ordering::SeqCst) & LC_PINNED, 0);
+        assert!(conn.ensure_not_discarded().is_err());
+        // Terminal: the requester must not send an urgent byte to the (stale) socket.
+        assert_eq!(requester.request(), CancelDisposition::Completed);
+        let snapshot = operation.snapshot().unwrap();
+        assert_eq!(snapshot.outcome, CancelOutcome::Unknown);
+        assert!(snapshot.connection_discarded);
+    }
+
+    #[tokio::test]
+    async fn failed_cancelable_send_discards_the_connection() {
+        let (mut conn, server) = make_tcp_mock_connection().await;
+        // Reset the connection so the client's next write fails. A zero linger sends RST at
+        // once and never blocks on drop, which is what the deprecation warns about.
+        #[allow(deprecated)]
+        server.set_linger(Some(std::time::Duration::ZERO)).unwrap();
+        drop(server);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let stmt = PreparedStatement::new(9, STMT_INSERT, 0, Vec::new());
+        let operation = CancelOperation::new();
+        let snapshot = conn
+            .execute_stmt_cancelable(&stmt, &[], &operation)
+            .await
+            .expect("a send failure is reported in the snapshot");
+        assert_eq!(snapshot.outcome, CancelOutcome::Unknown);
+        assert!(snapshot.connection_discarded);
+        assert!(conn.ensure_not_discarded().is_err());
+        assert_eq!(conn.lifecycle.load(Ordering::SeqCst) & LC_PINNED, 0);
     }
 
     #[tokio::test]
