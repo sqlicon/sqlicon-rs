@@ -3567,9 +3567,23 @@ impl Connection {
         Ok((handle, dbname))
     }
 
-    /// Opens a Smart Large Object (BLOB / CLOB) by hexadecimal locator string.
+    /// Opens a Smart Large Object (BLOB / CLOB) by hexadecimal locator string, the form a
+    /// BLOB/CLOB column's [`Row::get_display_value`](crate::Row::get_display_value) returns.
+    ///
+    /// # Errors
+    /// [`Error::InvalidArgument`] if `locator_hex` is empty or not an even number of hex
+    /// digits (it is placed into SQL text, so nothing else may pass); otherwise any server
+    /// or I/O error, e.g. -937 for a locator the server cannot convert.
     pub async fn sblob_open(&mut self, locator_hex: &str, mode: SblobOpenMode) -> Result<i32> {
         self.ensure_not_discarded()?;
+        if locator_hex.is_empty()
+            || !locator_hex.len().is_multiple_of(2)
+            || !locator_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::InvalidArgument(
+                "smart-LOB locator must be a non-empty, even-length hex string".into(),
+            ));
+        }
         let mode_code = mode as i32;
         let sql = format!("SELECT ifx_lo_open('{locator_hex}'::BLOB, {mode_code}) FROM sysmaster:sysdual");
         let res = self.query(&sql).await?;
@@ -4760,6 +4774,26 @@ pub(crate) mod protocol_hardening_tests {
         let mut probe = [0u8; 2];
         let sent = tokio::time::timeout(limit, server_io.read(&mut probe)).await;
         assert!(sent.is_err(), "a discarded connection wrote to the server");
+    }
+
+    #[tokio::test]
+    async fn sblob_open_refuses_non_hex_locators_before_sending() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        for locator in ["", "abc", "0g", "00'::BLOB, 4) FROM t WHERE (SELECT 1) = 1 --"] {
+            assert!(
+                matches!(
+                    conn.sblob_open(locator, SblobOpenMode::ReadOnly).await,
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{locator:?}"
+            );
+        }
+        drop(conn);
+        let mut sent = Vec::new();
+        server_io.read_to_end(&mut sent).await.unwrap();
+        assert!(sent.is_empty(), "sent {sent:?}");
     }
 
     #[test]
