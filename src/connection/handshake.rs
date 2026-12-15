@@ -7,6 +7,7 @@ use crate::protocol::constants::*;
 use crate::protocol::opcodes::Opcode;
 use crate::protocol::sl_header::SlHeader;
 use bytes::{BufMut, BytesMut};
+use tracing::debug;
 use zeroize::Zeroize;
 
 /// Builds the complete `CONREQ` frame (SL Header + ASC-BINARY body).
@@ -372,63 +373,44 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
     Ok(preamble)
 }
 
-/// Parses the ASC-BINARY body of `CONACC` or `CONREJ`.
+/// Parses the ASC-BINARY body of `CONACC` or `CONREJ`, as libsqli's `parse_conacc_body`:
+/// walks the fixed header fields up to `Cap_1`, then scans for tag 102 and its `svcError`.
+/// A field that overruns the body ends the walk early; the scan for tag 102 still runs
+/// from there, so a rejection is never mistaken for an acceptance.
+///
+/// # Errors
+/// Returns [`Error::Protocol`] for a body shorter than 4 bytes and
+/// [`Error::Authentication`] when the server reports a non-zero `svcError`.
 pub fn parse_conacc_body(body: &[u8]) -> Result<ServerCapabilities> {
     if body.len() < 4 {
         return Err(Error::Protocol("CONACC body too short".into()));
     }
 
+    let mut caps = ServerCapabilities::default();
     let mut pos = 0;
-    let mut cap_1: i32 = 0;
-
-    // Scan header tags
-    if pos + 4 <= body.len() {
-        pos += 4; // skip tag 100 and 101
-    }
-    if pos + 4 <= body.len() {
-        pos += 4; // skip protocol version
-    }
-
-    // Skip float type [2-byte len][data]
-    if pos + 2 <= body.len() {
-        let ft_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2 + ft_len;
-    }
-
-    // Skip tag 108 + 12 bytes
-    if pos + 14 <= body.len() {
-        pos += 14;
-    }
-
-    // Skip product version [2-byte len][data]
-    if pos + 2 <= body.len() {
-        let pv_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2 + pv_len;
-    }
-
-    // Skip RDS [2-byte len][data]
-    if pos + 2 <= body.len() {
-        let rds_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2 + rds_len;
-    }
-
-    // Skip App ID [2-byte len][data]
-    if pos + 2 <= body.len() {
-        let aid_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2 + aid_len;
-    }
-
-    // Read Cap_1
-    if pos + 4 <= body.len() {
-        cap_1 = i32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
+    // Tags 100/101 (4), protocol version (4), float type, tag 108 + 12 bytes, product
+    // version, RDS, App ID, Cap_1, then Cap_2, Cap_3 and flags (10).
+    let header_walked = (|| {
+        skip(body, &mut pos, 8)?;
+        skip_counted(body, &mut pos)?;
+        skip(body, &mut pos, 14)?;
+        for _ in 0..3 {
+            skip_counted(body, &mut pos)?;
+        }
+        let cap = body.get(pos..pos.checked_add(4)?)?;
+        caps.cap_1 = i32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]);
         pos += 4;
+        skip(body, &mut pos, 10)
+    })();
+    if header_walked.is_none() {
+        debug!("CONACC header ends early at offset {pos}; scanning for tag 102 from there");
     }
 
-    // Scan forward for tag 102 to check svcError
-    while pos + 8 <= body.len() {
-        let tag = u16::from_be_bytes([body[pos], body[pos + 1]]);
+    // Scan forward for tag 102 to check svcError.
+    while let Some(window) = pos.checked_add(8).and_then(|end| body.get(pos..end)) {
+        let tag = u16::from_be_bytes([window[0], window[1]]);
         if tag == 102 {
-            let svc_error = i16::from_be_bytes([body[pos + 6], body[pos + 7]]);
+            let svc_error = i16::from_be_bytes([window[6], window[7]]);
             if svc_error != 0 {
                 return Err(Error::Authentication(format!(
                     "Server rejected connection with svcError: {svc_error}"
@@ -442,9 +424,23 @@ pub fn parse_conacc_body(body: &[u8]) -> Result<ServerCapabilities> {
         pos += 1;
     }
 
-    let mut caps = ServerCapabilities::default();
-    caps.cap_1 = cap_1;
     Ok(caps)
+}
+
+/// Advances `pos` by `n` if the body holds that many more bytes.
+fn skip(body: &[u8], pos: &mut usize, n: usize) -> Option<()> {
+    let end = pos.checked_add(n).filter(|&end| end <= body.len())?;
+    *pos = end;
+    Some(())
+}
+
+/// Skips a `[u16 length][data]` field. As in libsqli, the length is consumed even when its
+/// data overruns the body.
+fn skip_counted(body: &[u8], pos: &mut usize) -> Option<()> {
+    let len = body.get(*pos..pos.checked_add(2)?)?;
+    let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+    *pos += 2;
+    skip(body, pos, len)
 }
 
 /// Builds the `SQ_PROTOCOLS` exchange request packet.
@@ -523,6 +519,58 @@ pub fn build_sq_dbopen_packet(db_name: &str) -> BytesMut {
 
 #[cfg(test)]
 mod tests {
+
+    /// CONACC body captured from Informix 14.10 (ol_iep), SL header stripped.
+    const CAPTURED_CONACC: &str = "006400650000003d0006494545454900006c737276696e66780000000000002d496e666f726d69782044796e616d6963205365727665722056657273696f6e20392e35392e4643313357313000000773657269616c0000066f6c5f6965000000013c00000000000000000000000000006f6e0000000000000000003d736f6374637000000000000000660000000000000000000000140000006b000000000000001900000000000d66353536336631663331373200000000022f00006e0004000000000074002f000003e8000003e800252f6f70742f696e666f726d69782f31342e31302e31332e31302f62696e2f6f6e696e697400007f";
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// A CONREJ-like body: header up to the float type, whose length overruns the body
+    /// once the rest is cut short, followed by tag 102 with `svc_error`.
+    fn body_with_overrun_then_svc_error(svc_error: i16) -> Vec<u8> {
+        let mut b = vec![0, 100, 0, 101, 0, 0, 0, 0x3d];
+        b.extend_from_slice(&[0xff, 0xf0]); // float-type length far beyond the body
+        b.extend_from_slice(&[0, 102, 0, 0, 0, 0]);
+        b.extend_from_slice(&svc_error.to_be_bytes());
+        b.extend_from_slice(&[0, 127]);
+        b
+    }
+
+    #[test]
+    fn captured_conacc_is_accepted_with_cap_1() {
+        let caps = parse_conacc_body(&hex(CAPTURED_CONACC)).unwrap();
+        assert_ne!(caps.cap_1, 0, "Cap_1 must be read from the captured body");
+    }
+
+    #[test]
+    fn svc_error_after_an_overrunning_length_is_a_rejection() {
+        let err = parse_conacc_body(&body_with_overrun_then_svc_error(-951)).unwrap_err();
+        assert!(
+            matches!(&err, Error::Authentication(m) if m.contains("-951")),
+            "got {err:?}"
+        );
+        assert!(parse_conacc_body(&body_with_overrun_then_svc_error(0)).is_ok());
+    }
+
+    #[test]
+    fn tag_102_pattern_inside_cap_2_is_not_mistaken_for_svc_error() {
+        let mut body = hex(CAPTURED_CONACC);
+        let caps = parse_conacc_body(&body).unwrap();
+        let cap_1 = caps.cap_1.to_be_bytes();
+        let cap_2 = body
+            .windows(4)
+            .position(|w| w == cap_1)
+            .expect("Cap_1 in captured body")
+            + 4;
+        // Cap_2..flags hold bytes that look like tag 102 with a non-zero svcError.
+        body[cap_2..cap_2 + 8].copy_from_slice(&[0, 102, 0, 0, 0, 0, 0xff, 0xff]);
+        assert!(parse_conacc_body(&body).is_ok());
+    }
     use super::*;
 
     #[test]
