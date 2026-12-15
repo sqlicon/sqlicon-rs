@@ -14,6 +14,9 @@ pub struct Row {
     pub(crate) tuple_data: Vec<u8>,
     pub(crate) columns: Vec<ColumnInfo>,
     pub(crate) col_offsets: Vec<usize>,
+    /// First column whose wire width could not be determined, with the reason. That column
+    /// and every later one cannot be located in `tuple_data`.
+    pub(crate) layout_error: Option<(usize, String)>,
     pub(crate) db_locale: Option<String>,
     /// Materialized legacy BYTE/TEXT column values, indexed by column position. `tuple_data`
     /// only ever carries the opaque 56-byte LOB locator descriptor for these columns (that's
@@ -35,12 +38,13 @@ impl Row {
         columns: Vec<ColumnInfo>,
         db_locale: Option<String>,
     ) -> Self {
-        let col_offsets = Self::calculate_col_offsets(&tuple_data, &columns);
+        let (col_offsets, layout_error) = Self::calculate_col_offsets(&tuple_data, &columns);
         let materialized_lobs = vec![None; columns.len()];
         Self {
             tuple_data,
             columns,
             col_offsets,
+            layout_error,
             db_locale,
             materialized_lobs,
         }
@@ -60,81 +64,107 @@ impl Row {
         self.db_locale = locale;
     }
 
-    fn calculate_col_offsets(tuple_data: &[u8], columns: &[ColumnInfo]) -> Vec<usize> {
+    /// Computes each column's start offset in `tuple_data`. Stops at the first column whose
+    /// width cannot be determined and reports it, since every later offset would be a guess.
+    fn calculate_col_offsets(
+        tuple_data: &[u8],
+        columns: &[ColumnInfo],
+    ) -> (Vec<usize>, Option<(usize, String)>) {
         let mut offsets = Vec::with_capacity(columns.len());
-        let mut offset = 0;
-
-        for col in columns {
+        let mut offset: usize = 0;
+        for (index, col) in columns.iter().enumerate() {
             offsets.push(offset);
             if offset >= tuple_data.len() {
-                continue;
+                continue; // reported when the column is read
             }
-
-            let span = match col.col_type {
-                ColumnType::VarChar | ColumnType::NVarChar => {
-                    let len = tuple_data[offset] as usize;
-                    1 + len
-                }
-                ColumnType::Bool
-                | ColumnType::DBoolean
-                | ColumnType::LVarChar
-                | ColumnType::Blob
-                | ColumnType::Clob
-                | ColumnType::Set
-                | ColumnType::MultiSet
-                | ColumnType::List
-                | ColumnType::Row
-                | ColumnType::Collection => {
-                    if offset + 5 <= tuple_data.len() {
-                        let len = u32::from_be_bytes([
-                            tuple_data[offset + 1],
-                            tuple_data[offset + 2],
-                            tuple_data[offset + 3],
-                            tuple_data[offset + 4],
-                        ]) as usize;
-                        5 + len
-                    } else if offset + 2 <= tuple_data.len() {
-                        let len = u16::from_be_bytes([tuple_data[offset], tuple_data[offset + 1]]) as usize;
-                        2 + len
-                    } else {
-                        1
-                    }
-                }
-                ColumnType::Char | ColumnType::NChar => {
-                    let width = if col.encoded_length > 0 { col.encoded_length as usize } else { 1 };
-                    if offset + width <= tuple_data.len() {
-                        width
-                    } else {
-                        let len = tuple_data[offset] as usize;
-                        1 + len
-                    }
-                }
-                ColumnType::SmallInt => 2,
-                ColumnType::Int | ColumnType::Serial | ColumnType::Date => 4,
-                ColumnType::Float | ColumnType::BigInt | ColumnType::BigSerial => 8,
-                ColumnType::Int8 | ColumnType::Serial8 => 10,
-                ColumnType::Decimal | ColumnType::Money => {
-                    decimal_wire_size(col.encoded_length as u16).unwrap_or(16)
-                }
-                ColumnType::DateTime => {
-                    temporal_wire_size(col.encoded_length as u16, false).unwrap_or(8)
-                }
-                ColumnType::Interval => {
-                    temporal_wire_size(col.encoded_length as u16, true).unwrap_or(8)
-                }
-                ColumnType::Byte | ColumnType::Text => {
-                    if col.encoded_length > 0 { col.encoded_length as usize } else { 56 }
-                }
-                _ => {
-                    let width = col.encoded_length as usize;
-                    if width > 0 { width } else { 4 }
-                }
-            };
-
-            offset += span;
+            match Self::column_span(tuple_data, offset, col) {
+                Ok(span) => offset = offset.saturating_add(span),
+                Err(reason) => return (offsets, Some((index, reason))),
+            }
         }
+        (offsets, None)
+    }
 
-        offsets
+    /// Wire width of `col` starting at `offset` (which is inside `tuple_data`).
+    fn column_span(
+        tuple_data: &[u8],
+        offset: usize,
+        col: &ColumnInfo,
+    ) -> std::result::Result<usize, String> {
+        let at = |pos: usize| tuple_data.get(pos).copied().unwrap_or(0);
+        let qualifier = || {
+            u16::try_from(col.encoded_length)
+                .map_err(|_| format!("qualifier {} exceeds 16 bits", col.encoded_length))
+        };
+        let span = match col.col_type {
+            ColumnType::VarChar | ColumnType::NVarChar => 1 + usize::from(at(offset)),
+            ColumnType::Bool
+            | ColumnType::DBoolean
+            | ColumnType::LVarChar
+            | ColumnType::Blob
+            | ColumnType::Clob
+            | ColumnType::Set
+            | ColumnType::MultiSet
+            | ColumnType::List
+            | ColumnType::Row
+            | ColumnType::Collection => {
+                if offset.saturating_add(5) <= tuple_data.len() {
+                    let len = u32::from_be_bytes([
+                        at(offset + 1),
+                        at(offset + 2),
+                        at(offset + 3),
+                        at(offset + 4),
+                    ]);
+                    usize::try_from(len)
+                        .map_err(|_| format!("length {len} exceeds the address space"))?
+                        .saturating_add(5)
+                } else if offset.saturating_add(2) <= tuple_data.len() {
+                    2 + usize::from(u16::from_be_bytes([at(offset), at(offset + 1)]))
+                } else {
+                    1
+                }
+            }
+            ColumnType::Char | ColumnType::NChar => {
+                let width = usize::try_from(col.encoded_length.max(1)).map_err(|_| {
+                    format!("width {} exceeds the address space", col.encoded_length)
+                })?;
+                if offset.saturating_add(width) > tuple_data.len() {
+                    return Err(format!(
+                        "CHAR width {width} at offset {offset} exceeds the {}-byte tuple",
+                        tuple_data.len()
+                    ));
+                }
+                width
+            }
+            ColumnType::SmallInt => 2,
+            ColumnType::Int | ColumnType::Serial | ColumnType::Date | ColumnType::SmallFloat => 4,
+            ColumnType::Float | ColumnType::BigInt | ColumnType::BigSerial => 8,
+            ColumnType::Int8 | ColumnType::Serial8 => 10,
+            ColumnType::Decimal | ColumnType::Money => {
+                decimal_wire_size(qualifier()?).map_err(|e| e.to_string())?
+            }
+            ColumnType::DateTime => {
+                temporal_wire_size(qualifier()?, false).map_err(|e| e.to_string())?
+            }
+            ColumnType::Interval => {
+                temporal_wire_size(qualifier()?, true).map_err(|e| e.to_string())?
+            }
+            ColumnType::Byte | ColumnType::Text => {
+                if col.encoded_length > 0 {
+                    usize::try_from(col.encoded_length).map_err(|_| {
+                        format!("width {} exceeds the address space", col.encoded_length)
+                    })?
+                } else {
+                    56 // legacy LOB locator descriptor
+                }
+            }
+            // Informix never sends an untyped NULL column (`SELECT NULL` is -201).
+            ColumnType::Null => return Err("untyped NULL column has no wire width".into()),
+            ColumnType::Unknown => {
+                return Err(format!("unsupported type id {}", col.flags));
+            }
+        };
+        Ok(span)
     }
 
     pub fn column_count(&self) -> usize {
@@ -159,14 +189,16 @@ impl Row {
             Error::OutOfRange(format!("Column index {index} out of range (count: {})", self.columns.len()))
         })?;
 
-        if let Some(unknown) = self.columns
-            .iter()
-            .take(index.saturating_add(1))
-            .find(|c| c.col_type == ColumnType::Unknown)
+        if let Some((first_bad, reason)) = &self.layout_error
+            && index >= *first_bad
         {
+            let bad_name = self
+                .columns
+                .get(*first_bad)
+                .map_or("?", |c| c.name.as_str());
             return Err(Error::Protocol(format!(
-                "Column '{}' cannot be located: column '{}' has unsupported type id {}",
-                col.name, unknown.name, unknown.flags
+                "Column '{}' cannot be located: the width of column '{bad_name}' is unknown ({reason})",
+                col.name
             )));
         }
 
@@ -255,7 +287,7 @@ impl Row {
                 }
             }
             ColumnType::Decimal | ColumnType::Money => {
-                let width = decimal_wire_size(col.encoded_length as u16)?;
+                let width = decimal_wire_size(Self::decimal_qualifier(col)?)?;
                 if base + width <= buf.len() {
                     let slice = &buf[base..base + width];
                     if slice.iter().all(|&b| b == 0) {
@@ -268,7 +300,7 @@ impl Row {
                 }
             }
             ColumnType::DateTime => {
-                let width = temporal_wire_size(col.encoded_length as u16, false)?;
+                let width = temporal_wire_size(Self::decimal_qualifier(col)?, false)?;
                 if base + width <= buf.len() {
                     let slice = &buf[base..base + width];
                     if slice.iter().all(|&b| b == 0) {
@@ -281,7 +313,7 @@ impl Row {
                 }
             }
             ColumnType::Interval => {
-                let width = temporal_wire_size(col.encoded_length as u16, true)?;
+                let width = temporal_wire_size(Self::decimal_qualifier(col)?, true)?;
                 if base + width <= buf.len() {
                     let slice = &buf[base..base + width];
                     if slice.iter().all(|&b| b == 0) {
@@ -543,10 +575,11 @@ impl Row {
         }
     }
 
+    /// The DECIMAL/DATETIME/INTERVAL qualifier carried in `encoded_length`.
     fn decimal_qualifier(col: &ColumnInfo) -> Result<u16> {
         u16::try_from(col.encoded_length).map_err(|_| {
             Error::Protocol(format!(
-                "Invalid decimal qualifier length {}",
+                "Invalid qualifier {} (exceeds 16 bits)",
                 col.encoded_length
             ))
         })
@@ -1144,6 +1177,29 @@ mod tests {
             wire.to_vec(),
             vec![ColumnInfo::new("c", col_type, 0, encoded_length, 0, 0)],
         )
+    }
+
+    #[test]
+    fn a_qualifier_beyond_16_bits_is_not_truncated() {
+        // 0x1_0A02 truncates to DECIMAL(10,2); the next column must not be read after it.
+        let cols = vec![
+            ColumnInfo::new("d", ColumnType::Decimal, 0, 0x1_0A02, 0, 0),
+            ColumnInfo::new("i", ColumnType::Int, 0, 4, 0, 1),
+        ];
+        let row = Row::new(vec![0xC1, 0, 0, 0, 0, 0, 0, 42], cols);
+        assert!(matches!(row.get_raw_column(0), Err(Error::Protocol(_))));
+        assert!(matches!(row.get_i64(1), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn a_char_wider_than_the_tuple_is_a_layout_error() {
+        let cols = vec![
+            ColumnInfo::new("c", ColumnType::Char, 0, 20, 0, 0),
+            ColumnInfo::new("i", ColumnType::Int, 0, 4, 0, 1),
+        ];
+        let row = Row::new(vec![3, b'a', b'b', b'c', 0, 0, 0, 42], cols);
+        assert!(matches!(row.get_raw_column(0), Err(Error::Protocol(_))));
+        assert!(matches!(row.get_i64(1), Err(Error::Protocol(_))));
     }
 
     #[test]
