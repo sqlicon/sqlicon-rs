@@ -53,6 +53,16 @@ pub enum ColumnType {
     Int8 = 17,
     /// Auto-incrementing 64-bit INT8 integer (`SERIAL8`).
     Serial8 = 18,
+    /// `SET` collection, delivered as its text form (e.g. `SET{1,2}`).
+    Set = 19,
+    /// `MULTISET` collection, delivered as its text form.
+    MultiSet = 20,
+    /// `LIST` collection, delivered as its text form.
+    List = 21,
+    /// Unnamed or named `ROW` value, delivered as its text form (e.g. `ROW(1,'x')`).
+    Row = 22,
+    /// Generic `COLLECTION`, delivered as its text form.
+    Collection = 23,
     /// Large variable-length character string up to 32KB (`LVARCHAR`).
     LVarChar = 40,
     /// 1-byte boolean flag (`BOOLEAN`).
@@ -67,6 +77,11 @@ pub enum ColumnType {
     Clob = 101,
     /// Smart Large Binary Object locator (`BLOB`).
     Blob = 102,
+    /// A type id this crate cannot lay out (the raw id is in [`ColumnInfo::flags`]). Its
+    /// value and those of all later columns in the row cannot be read.
+    ///
+    /// [`ColumnInfo::flags`]: crate::ColumnInfo
+    Unknown = 0xFFFF,
 }
 
 impl ColumnType {
@@ -92,6 +107,12 @@ impl ColumnType {
             Self::NVarChar => "NVARCHAR",
             Self::Int8 => "INT8",
             Self::Serial8 => "SERIAL8",
+            Self::Set => "SET",
+            Self::MultiSet => "MULTISET",
+            Self::List => "LIST",
+            Self::Row => "ROW",
+            Self::Collection => "COLLECTION",
+            Self::Unknown => "UNKNOWN",
             Self::LVarChar => "LVARCHAR",
             Self::Bool => "BOOLEAN",
             Self::DBoolean => "DBOOLEAN",
@@ -125,6 +146,11 @@ impl ColumnType {
             16 => Some(Self::NVarChar),
             17 => Some(Self::Int8),
             18 => Some(Self::Serial8),
+            19 => Some(Self::Set),
+            20 => Some(Self::MultiSet),
+            21 => Some(Self::List),
+            22 => Some(Self::Row),
+            23 => Some(Self::Collection),
             40 => Some(Self::LVarChar),
             41 => Some(Self::Bool),
             45 => Some(Self::DBoolean),

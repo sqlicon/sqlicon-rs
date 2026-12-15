@@ -1170,7 +1170,7 @@ impl Connection {
                 Some(11) => ColumnType::Clob,
                 Some(1) => ColumnType::LVarChar,
                 Some(5) => ColumnType::Bool,
-                _ => ColumnType::from_raw(type_raw).unwrap_or(ColumnType::Char),
+                _ => ColumnType::from_raw(type_raw).unwrap_or(ColumnType::Unknown),
             };
 
             let mut col_info = ColumnInfo::new(
@@ -1250,7 +1250,7 @@ impl Connection {
                 11 => ColumnType::Clob,
                 1 => ColumnType::LVarChar,
                 5 => ColumnType::Bool,
-                _ => ColumnType::from_raw(type_raw).unwrap_or(ColumnType::Char),
+                _ => ColumnType::from_raw(type_raw).unwrap_or(ColumnType::Unknown),
             };
             let field_idx = i32::try_from(idx + 1).unwrap_or(i32::MAX);
             let mut col_info =

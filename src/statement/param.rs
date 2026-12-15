@@ -133,25 +133,6 @@ impl From<&SblobHandle> for ParameterValue {
 }
 
 impl ParameterValue {
-    pub fn wire_type(&self) -> u8 {
-        match self {
-            Self::Null => 0,
-            Self::NullTyped(ct) => *ct as u8,
-            Self::Bool(_) => 13,   // Encoded as VARCHAR "t"/"f", matching libsqli sqli_bind_bool
-            Self::Int(_) => 2,     // SQLI_TYPE_INT
-            Self::BigInt(_) => 52, // SQLI_TYPE_BIGINT
-            Self::Float(_) => 3,   // SQLI_TYPE_FLOAT
-            Self::String(_) => 13, // SQLI_TYPE_VARCHAR
-            Self::Bytes(_) => 11,  // SQLI_TYPE_BYTE
-            Self::Date(_) => 7,    // SQLI_TYPE_DATE
-            Self::Decimal(_, _) => 5, // SQLI_TYPE_DECIMAL
-            Self::DateTime(_, _) => 10, // SQLI_TYPE_DATETIME
-            Self::Interval(_, _) => 14, // SQLI_TYPE_INTERVAL
-            Self::Sblob(_, _) => 44,    // SQLI_TYPE_BLOB / SQLI_TYPE_CLOB wire type 44
-        }
-    }
-
-
     pub fn encode_into(&self, buf: &mut BytesMut) -> Result<()> {
         self.encode_into_with_locale(buf, None)
     }
@@ -282,6 +263,11 @@ impl ParameterValue {
             }
             Self::NullTyped(ColumnType::Blob) => put_null_sblob(buf, SblobType::Blob),
             Self::NullTyped(ColumnType::Clob) => put_null_sblob(buf, SblobType::Clob),
+            Self::NullTyped(ColumnType::Unknown) => {
+                return Err(Error::InvalidArgument(
+                    "cannot bind a NULL of ColumnType::Unknown".into(),
+                ));
+            }
             Self::NullTyped(col_type) => put_null(buf, *col_type as u16),
             // NULL natives carry the null indicator and no data (libsqli); the qualifier is
             // still validated so a bad one fails whether or not the value is NULL.
@@ -538,6 +524,16 @@ mod legacy_lob_bind_tests {
         assert_eq!(descriptor_total_len(&entry), 5);
         assert!(p.needs_lob_streaming(Some(ColumnType::Text)));
         assert_eq!(p.lob_stream_bytes(None, ColumnType::Text).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn null_of_unknown_type_is_refused() {
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            ParameterValue::NullTyped(ColumnType::Unknown).encode_into(&mut buf),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(buf.is_empty());
     }
 
     #[test]

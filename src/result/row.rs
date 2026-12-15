@@ -75,7 +75,16 @@ impl Row {
                     let len = tuple_data[offset] as usize;
                     1 + len
                 }
-                ColumnType::Bool | ColumnType::DBoolean | ColumnType::LVarChar | ColumnType::Blob | ColumnType::Clob => {
+                ColumnType::Bool
+                | ColumnType::DBoolean
+                | ColumnType::LVarChar
+                | ColumnType::Blob
+                | ColumnType::Clob
+                | ColumnType::Set
+                | ColumnType::MultiSet
+                | ColumnType::List
+                | ColumnType::Row
+                | ColumnType::Collection => {
                     if offset + 5 <= tuple_data.len() {
                         let len = u32::from_be_bytes([
                             tuple_data[offset + 1],
@@ -150,6 +159,17 @@ impl Row {
             Error::OutOfRange(format!("Column index {index} out of range (count: {})", self.columns.len()))
         })?;
 
+        if let Some(unknown) = self.columns
+            .iter()
+            .take(index.saturating_add(1))
+            .find(|c| c.col_type == ColumnType::Unknown)
+        {
+            return Err(Error::Protocol(format!(
+                "Column '{}' cannot be located: column '{}' has unsupported type id {}",
+                col.name, unknown.name, unknown.flags
+            )));
+        }
+
         let base = self.col_offsets.get(index).copied().unwrap_or(col.col_start_pos as usize);
         let buf = &self.tuple_data;
         if base >= buf.len() {
@@ -189,7 +209,12 @@ impl Row {
                 }
                 Err(Error::Protocol("Invalid variable column framing".into()))
             }
-            ColumnType::LVarChar => {
+            ColumnType::LVarChar
+            | ColumnType::Set
+            | ColumnType::MultiSet
+            | ColumnType::List
+            | ColumnType::Row
+            | ColumnType::Collection => {
                 // 5-byte prefix [null_marker: u8][len: u32 BE]. NULL only
                 // when the marker byte is set; a zero-length value with a
                 // zero marker is a present-but-empty string, not NULL
@@ -467,7 +492,12 @@ impl Row {
             | ColumnType::NVarChar
             | ColumnType::LVarChar
             | ColumnType::Text
-            | ColumnType::Byte => Ok(()),
+            | ColumnType::Byte
+            | ColumnType::Set
+            | ColumnType::MultiSet
+            | ColumnType::List
+            | ColumnType::Row
+            | ColumnType::Collection => Ok(()),
             other => Err(Error::TypeMismatch {
                 expected: "character",
                 found: other.name(),
@@ -880,7 +910,16 @@ impl Row {
         };
 
         match col.col_type {
-            ColumnType::Char | ColumnType::NChar | ColumnType::VarChar | ColumnType::NVarChar | ColumnType::LVarChar => {
+            ColumnType::Char
+            | ColumnType::NChar
+            | ColumnType::VarChar
+            | ColumnType::NVarChar
+            | ColumnType::LVarChar
+            | ColumnType::Set
+            | ColumnType::MultiSet
+            | ColumnType::List
+            | ColumnType::Row
+            | ColumnType::Collection => {
                 let decoded = crate::types::charset::decode_wire_string(raw, self.db_locale.as_deref())?;
                 Ok(decoded.trim_end().to_string())
             }
@@ -1105,6 +1144,27 @@ mod tests {
             wire.to_vec(),
             vec![ColumnInfo::new("c", col_type, 0, encoded_length, 0, 0)],
         )
+    }
+
+    #[test]
+    fn columns_from_an_unknown_type_on_are_unreadable() {
+        let mut unknown = ColumnInfo::new("u", ColumnType::Unknown, 0, 0, 0, 0);
+        unknown.flags = 77;
+        let cols = vec![
+            ColumnInfo::new("a", ColumnType::Int, 0, 4, 0, 0),
+            unknown,
+            ColumnInfo::new("b", ColumnType::Int, 0, 4, 0, 1),
+        ];
+        let mut tuple = 7i32.to_be_bytes().to_vec();
+        tuple.extend_from_slice(&[1, 2, 3, 0, 0, 0, 42]);
+        let row = Row::new(tuple, cols);
+        assert_eq!(row.get_i64(0).unwrap(), Some(7));
+        for index in [1, 2] {
+            assert!(
+                matches!(row.get_raw_column(index), Err(Error::Protocol(m)) if m.contains("77")),
+                "column {index}"
+            );
+        }
     }
 
     #[test]
