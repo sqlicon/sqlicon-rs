@@ -6,13 +6,13 @@
 //! captured from Informix 14.10, SQ_PROTOCOLS, SQ_INFO, SQ_DBOPEN), and then reads request
 //! groups and writes scripted replies built with the helpers at the end of this module.
 //!
-//! Request framing: a client group ends with an `SQ_EOT` word. A payload word can also be
-//! 12, so [`Peer::read_group`] only ends a group at an `SQ_EOT` word after which the client
-//! sends nothing more for [`GROUP_QUIET`]; the client writes each group in one go and then
-//! waits for the reply.
+//! Request framing: the client writes each request group in one go and then waits for the
+//! reply, so [`Peer::read_group`] ends a group when the client sends nothing more for
+//! [`GROUP_QUIET`]. (Looking for a closing `SQ_EOT` does not work: a payload word can be 12,
+//! and `SQ_EOT` + `SQ_BEGIN`/`SQ_CMMTWORK` packets start with it instead.)
 #![allow(dead_code)]
 
-use sqlicon_rs::ConnectParams;
+use sqlicon_rs::{ConnectParams, Connection};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -48,7 +48,7 @@ pub mod op {
     pub const ACK: u16 = 128;
 }
 
-/// How long the client must stay silent after an `SQ_EOT` word for the group to end.
+/// How long the client must stay silent for a request group to end.
 pub const GROUP_QUIET: Duration = Duration::from_millis(30);
 
 /// Upper bound for any single wait, so a broken script fails instead of hanging.
@@ -172,6 +172,20 @@ impl ScriptedServer {
     }
 }
 
+/// Connects through a replayed handshake with `protocols` and returns the client, the
+/// server side, and the server (which must outlive the test's use of the port).
+pub async fn connected(protocols: Protocols) -> (Connection, Peer, ScriptedServer) {
+    let server = ScriptedServer::bind().await;
+    let params = server.params();
+    let script = async {
+        let mut peer = server.accept().await;
+        peer.handshake(protocols, true).await;
+        peer
+    };
+    let (conn, peer) = tokio::join!(Connection::connect(params), script);
+    (conn.expect("connect"), peer, server)
+}
+
 pub struct Peer {
     pub stream: TcpStream,
 }
@@ -208,18 +222,42 @@ impl Peer {
 
     /// Reads one request group (see the module docs for the framing rule).
     pub async fn read_group(&mut self) -> Vec<u8> {
+        self.try_read_group()
+            .await
+            .expect("client closed the connection")
+    }
+
+    /// Like [`Self::read_group`], but returns `None` once the client closed the socket.
+    pub async fn try_read_group(&mut self) -> Option<Vec<u8>> {
         let mut group = Vec::new();
         loop {
-            let word = self.read_exact(2).await;
+            let mut word = [0u8; 2];
+            match tokio::time::timeout(STEP_TIMEOUT, self.stream.read_exact(&mut word)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) if group.is_empty() => return None,
+                other => panic!("client stopped mid-group or hung: {other:?}"),
+            }
             group.extend_from_slice(&word);
-            if word == [0, 12] {
-                let mut probe = [0u8; 1];
-                match tokio::time::timeout(GROUP_QUIET, self.stream.peek(&mut probe)).await {
-                    Err(_) | Ok(Ok(0)) => return group,
-                    Ok(_) => {}
-                }
+            let mut probe = [0u8; 1];
+            match tokio::time::timeout(GROUP_QUIET, self.stream.peek(&mut probe)).await {
+                Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return Some(group),
+                Ok(Ok(_)) => {}
             }
         }
+    }
+
+    /// Answers every request group with `respond(request)` until the client closes the
+    /// socket, and returns the requests in order.
+    pub async fn serve(&mut self, mut respond: impl FnMut(&[u8]) -> Vec<u8>) -> Vec<Vec<u8>> {
+        let mut requests = Vec::new();
+        while let Some(request) = self.try_read_group().await {
+            let reply = respond(&request);
+            requests.push(request);
+            if !reply.is_empty() {
+                self.send(&reply).await;
+            }
+        }
+        requests
     }
 
     /// Reads everything until the client closes the socket.
@@ -265,6 +303,29 @@ impl Peer {
     }
 }
 
+/// Answers a cursor dialog like libsqli's mock query server: PREPARE with `prepare_reply`,
+/// the first NFETCH with `tuples` and DONE(`tuples.len()`), later NFETCHes with DONE alone,
+/// CLOSE/RELEASE with EOT, everything else with DONE + EOT.
+pub fn cursor_server(prepare_reply: Vec<u8>, tuples: Vec<Vec<u8>>) -> impl FnMut(&[u8]) -> Vec<u8> {
+    let mut fetched = false;
+    let rows = i32::try_from(tuples.len()).unwrap();
+    move |request| match command(request) {
+        op::PREPARE => prepare_reply.clone(),
+        op::NFETCH if !fetched => {
+            fetched = true;
+            [tuples.concat(), done(rows), eot()].concat()
+        }
+        op::NFETCH => [done(rows), eot()].concat(),
+        op::CLOSE | op::RELEASE => eot(),
+        _ => [done(0), eot()].concat(),
+    }
+}
+
+/// How often each command occurs in `requests`.
+pub fn count(requests: &[Vec<u8>], cmd: u16) -> usize {
+    requests.iter().filter(|r| command(r) == cmd).count()
+}
+
 /// The command of a request group: the first opcode, or the one after `SQ_ID <stmt>`.
 pub fn command(request: &[u8]) -> u16 {
     let word = |i: usize| u16::from_be_bytes([request[i], request[i + 1]]);
@@ -298,6 +359,7 @@ pub fn done_with_serial(rows: i32, errd1: u32) -> Vec<u8> {
     out.extend_from_slice(&rows.to_be_bytes());
     out.extend_from_slice(&0i32.to_be_bytes()); // row id
     out.extend_from_slice(&errd1.to_be_bytes());
+    out.extend_from_slice(&[0; 8]); // errd2, errd3 (always sent by Informix 14.10)
     out
 }
 

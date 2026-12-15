@@ -3051,7 +3051,7 @@ impl Connection {
         self.send_savepoint(Opcode::Sqlirbacksvpt, name, None).await
     }
 
-    /// Begins a batch execution block using Informix `SQ_BATCHSTART` (opcode 101).
+    /// Begins a batch execution block using Informix `SQ_BATCHSTART` (opcode 141).
     ///
     /// # Errors
     /// Returns [`Error::InvalidState`] if a batch is already active (batches do not nest,
@@ -3069,7 +3069,7 @@ impl Connection {
         Ok(())
     }
 
-    /// Ends a batch execution block using Informix `SQ_BATCHEND` (opcode 102).
+    /// Ends a batch execution block using Informix `SQ_BATCHEND` (opcode 142).
     ///
     /// # Errors
     /// Returns [`Error::InvalidState`] if no batch is active, and an I/O error if sending
