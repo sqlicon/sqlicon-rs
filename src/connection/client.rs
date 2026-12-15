@@ -375,6 +375,15 @@ fn decode_ifx_int8_serial(buf: &[u8; 10]) -> Option<i64> {
     })
 }
 
+/// The key an `SQ_INSERTDONE` reports: the BIGSERIAL value if set, else the SERIAL8 value
+/// if set. Serial keys are never 0, so 0 means the field belongs to the other serial type.
+fn insertdone_generated_key(serial8: &[u8; 10], bigserial: i64) -> Option<i64> {
+    if bigserial != 0 {
+        return Some(bigserial);
+    }
+    decode_ifx_int8_serial(serial8).filter(|&v| v != 0)
+}
+
 pub fn is_likely_opcode(v: u16) -> bool {
     matches!(
         v,
@@ -1569,12 +1578,17 @@ impl Connection {
                     self.drain_info().await?;
                 }
                 94 => {
-                    // SQ_INSERTDONE: 10-byte SERIAL8 payload (Informix INT8
-                    // wire format), overriding any 32-bit value already
-                    // captured from DONE's errd1 for SERIAL8/BIGSERIAL columns.
-                    let mut buf10 = [0u8; 10];
-                    self.stream.read_exact(&mut buf10).await?;
-                    if let Some(generated) = decode_ifx_int8_serial(&buf10) {
+                    // SQ_INSERTDONE: the SERIAL8 value (10 bytes, Informix INT8 layout),
+                    // then the BIGSERIAL value (8-byte BE i64), as the Informix client's
+                    // _sqg_insertdone reads it. 14.10 always sends both; the field of the
+                    // other serial type is 0. Either overrides the 32-bit SERIAL value
+                    // from DONE's errd1.
+                    let mut serial8 = [0u8; 10];
+                    self.stream.read_exact(&mut serial8).await?;
+                    let mut bigserial = [0u8; 8];
+                    self.stream.read_exact(&mut bigserial).await?;
+                    let bigserial = i64::from_be_bytes(bigserial);
+                    if let Some(generated) = insertdone_generated_key(&serial8, bigserial) {
                         turn.generated_serial = Some(generated);
                     }
                 }
@@ -4858,10 +4872,27 @@ pub(crate) mod protocol_hardening_tests {
         wire.put_i16(1); // sign
         wire.put_u32((serial & 0xFFFF_FFFF) as u32);
         wire.put_u32((serial >> 32) as u32);
+        wire.put_i64(0); // BIGSERIAL field
         put_done_and_eot(&mut wire, 1);
         let (_conn, turn) = dispatch_wire(&wire).await;
         let turn = turn.unwrap();
         assert_eq!(turn.generated_serial, Some(1_234_567_890_123));
+        assert_eq!(turn.rows_affected, 1);
+    }
+
+    /// SQ_INSERTDONE as 14.10 sends it for a BIGSERIAL table (captured): an empty SERIAL8
+    /// field, then the BIGSERIAL value. 70000 used to leave `0001 1170` to be read as
+    /// opcodes, which hid the DONE and hung the turn.
+    #[tokio::test]
+    async fn insertdone_exposes_a_generated_bigserial() {
+        let mut wire = BytesMut::new();
+        wire.put_u16(Opcode::Insertdone as u16);
+        wire.put_slice(&[0, 1, 0, 0, 0, 0, 0, 0, 0, 0]); // SERIAL8: sign 1, value 0
+        wire.put_i64(70_000);
+        put_done_and_eot(&mut wire, 1);
+        let (_conn, turn) = dispatch_wire(&wire).await;
+        let turn = turn.unwrap();
+        assert_eq!(turn.generated_serial, Some(70_000));
         assert_eq!(turn.rows_affected, 1);
     }
 
