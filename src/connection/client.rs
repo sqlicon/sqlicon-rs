@@ -782,11 +782,25 @@ impl Connection {
         self.params.database = Some(db);
     }
 
-    /// Checks if the underlying socket is still responsive by executing a lightweight probe.
+    /// Checks that the server still answers on this connection with one PREPARE round trip.
+    ///
+    /// Any reply proves the session alive and in step, including a server error: the probe
+    /// fails with -349 before a database is selected and with -206 in an ANSI database where
+    /// `systables` needs its owner. Nothing is executed and no transaction is started.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidState`] for a discarded connection and any I/O or protocol
+    /// error of the round trip.
     pub async fn ping(&mut self) -> Result<()> {
         self.ensure_not_discarded()?;
-        let _ = self.query("SELECT FIRST 1 1 FROM systables").await?;
-        Ok(())
+        match self.prepare("SELECT FIRST 1 1 FROM systables").await {
+            Ok(stmt) => self.close_statement(stmt.id()).await,
+            Err(Error::Server { sqlcode, .. }) => {
+                debug!("ping: server answered with SQLCODE {sqlcode}; connection is alive");
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns `true` if the connection is usable: it is [`ConnectionState::Ready`] or
