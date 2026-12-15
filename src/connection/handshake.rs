@@ -10,10 +10,48 @@ use bytes::{BufMut, BytesMut};
 use tracing::debug;
 use zeroize::Zeroize;
 
+/// `len` as a 2-byte wire length, or [`Error::OutOfRange`] naming `what`.
+fn wire_len(len: usize, what: &str) -> Result<u16> {
+    u16::try_from(len)
+        .map_err(|_| Error::OutOfRange(format!("{what} exceeds the 65535-byte wire limit")))
+}
+
+/// Writes `[u16 length][bytes]`.
+fn put_counted(buf: &mut BytesMut, bytes: &[u8], what: &str) -> Result<()> {
+    buf.put_u16(wire_len(bytes.len(), what)?);
+    buf.put_slice(bytes);
+    Ok(())
+}
+
+/// Writes `[u16 length counting the NUL][bytes][NUL]`.
+fn put_nul_terminated(buf: &mut BytesMut, bytes: &[u8], what: &str) -> Result<()> {
+    buf.put_u16(wire_len(bytes.len() + 1, what)?);
+    buf.put_slice(bytes);
+    buf.put_u8(0);
+    Ok(())
+}
+
 /// Builds the complete `CONREQ` frame (SL Header + ASC-BINARY body).
+///
+/// # Errors
+/// Returns [`Error::OutOfRange`] if a field or the frame exceeds its 16-bit wire length.
 pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<BytesMut> {
     let mut body = BytesMut::with_capacity(512);
+    let frame = write_conreq_body(&mut body, params, transport).and_then(|()| {
+        let pdu_size = wire_len(SL_HEADER_SIZE + body.len(), "CONREQ frame")?;
+        let sl_header = SlHeader::new(pdu_size, SL_TYPE_CONREQ, SL_PROT_SQLI, 0);
+        let mut frame = BytesMut::with_capacity(usize::from(pdu_size));
+        sl_header.encode(&mut frame);
+        frame.put_slice(&body);
+        Ok(frame)
+    });
+    // `body` holds the password in clear; only the returned frame may keep a copy.
+    body.as_mut().zeroize();
+    frame
+}
 
+/// Writes the ASC-BINARY body of `CONREQ` into `body`.
+fn write_conreq_body(body: &mut BytesMut, params: &ConnectParams, transport: &str) -> Result<()> {
     // Tag 100: ASC-BINARY wrapper
     body.put_u16(TAG_ASC_BINARY);
 
@@ -24,9 +62,7 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
     body.put_u32(SQLI_PROTO_VERSION);
 
     // Float type: length(2) + "IEEEM\0" = 8 bytes
-    let float_type = b"IEEEM\0";
-    body.put_u16(float_type.len() as u16);
-    body.put_slice(float_type);
+    put_counted(body, b"IEEEM\0", "float type")?;
 
     // Tag 108: Product type (12 bytes: "sqlexec\0\0\0\0\0")
     body.put_u16(TAG_PRODUCT_TYPE);
@@ -35,19 +71,13 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
     body.put_slice(&prod);
 
     // Product version: "9.280\0"
-    let version = b"9.280\0";
-    body.put_u16(version.len() as u16);
-    body.put_slice(version);
+    put_counted(body, b"9.280\0", "product version")?;
 
     // RDS number: "RDS#R000000\0"
-    let rds = b"RDS#R000000\0";
-    body.put_u16(rds.len() as u16);
-    body.put_slice(rds);
+    put_counted(body, b"RDS#R000000\0", "RDS number")?;
 
     // App ID: "sqli\0"
-    let app_id = b"sqli\0";
-    body.put_u16(app_id.len() as u16);
-    body.put_slice(app_id);
+    put_counted(body, b"sqli\0", "app id")?;
 
     // Capabilities
     body.put_i32(SQLI_CLIENT_CAP_1); // Cap_1
@@ -56,16 +86,10 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
     body.put_u16(1);                 // flags = 1
 
     // Username (len + user + NUL)
-    let user_bytes = params.username.as_bytes();
-    body.put_u16((user_bytes.len() + 1) as u16);
-    body.put_slice(user_bytes);
-    body.put_u8(0);
+    put_nul_terminated(body, params.username.as_bytes(), "username")?;
 
     // Password (len + pass + NUL)
-    let pass_bytes = params.password.as_bytes();
-    body.put_u16((pass_bytes.len() + 1) as u16);
-    body.put_slice(pass_bytes);
-    body.put_u8(0);
+    put_nul_terminated(body, params.password.as_bytes(), "password")?;
 
     // Protocol name: 8 bytes, "ol\0\0\0\0\0\0"
     let mut proto_name = [0u8; 8];
@@ -77,8 +101,9 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
 
     // Transport: 8 bytes fixed
     let mut transport_name = [0u8; 8];
-    let tlen = transport.len().min(7);
-    transport_name[..tlen].copy_from_slice(&transport.as_bytes()[..tlen]);
+    for (dst, src) in transport_name.iter_mut().zip(transport.bytes().take(7)) {
+        *dst = src;
+    }
     body.put_slice(&transport_name);
 
     // Network level: 4-byte int = 1
@@ -90,10 +115,7 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
     body.put_u32(3);
 
     // Server name (len + srv + NUL)
-    let srv_bytes = params.server.as_bytes();
-    body.put_u16((srv_bytes.len() + 1) as u16);
-    body.put_slice(srv_bytes);
-    body.put_u8(0);
+    put_nul_terminated(body, params.server.as_bytes(), "server name")?;
 
     // Database name: empty (len=0)
     body.put_u16(0);
@@ -115,15 +137,10 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
         ("NODEFDAC", "no"),
     ];
 
-    body.put_u16(env_pairs.len() as u16);
+    body.put_u16(wire_len(env_pairs.len(), "environment")?);
     for (k, v) in env_pairs {
-        body.put_u16((k.len() + 1) as u16);
-        body.put_slice(k.as_bytes());
-        body.put_u8(0);
-
-        body.put_u16((v.len() + 1) as u16);
-        body.put_slice(v.as_bytes());
-        body.put_u8(0);
+        put_nul_terminated(body, k.as_bytes(), "environment name")?;
+        put_nul_terminated(body, v.as_bytes(), k)?;
     }
 
     // Tag 107: Environment info
@@ -133,10 +150,7 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
     body.put_u32(0); // Thread ID placeholder
 
     // Hostname
-    let host_bytes = params.hostname.as_bytes();
-    body.put_u16((host_bytes.len() + 1) as u16);
-    body.put_slice(host_bytes);
-    body.put_u8(0);
+    put_nul_terminated(body, params.hostname.as_bytes(), "hostname")?;
 
     // 2-byte reserved
     body.put_u16(0);
@@ -145,41 +159,27 @@ pub fn build_conreq_packet(params: &ConnectParams, transport: &str) -> Result<By
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".into());
-    let cwd_bytes = cwd.as_bytes();
-    body.put_u16((cwd_bytes.len() + 1) as u16);
-    body.put_slice(cwd_bytes);
-    body.put_u8(0);
+    put_nul_terminated(body, cwd.as_bytes(), "working directory")?;
 
     // Tag 116: App name block
     let app_name = b"sqlicon\0";
     body.put_u16(TAG_APP_NAME);
-    body.put_u16((10 + app_name.len()) as u16);
+    body.put_u16(wire_len(10 + app_name.len(), "app name block")?);
     body.put_u32(0);
     body.put_u32(0);
-    body.put_u16(app_name.len() as u16);
-    body.put_slice(app_name);
+    put_counted(body, app_name, "app name")?;
 
     // Tag 127: End
     body.put_u16(TAG_END);
-
-    let pdu_size = (SL_HEADER_SIZE + body.len()) as u16;
-    let sl_header = SlHeader::new(pdu_size, SL_TYPE_CONREQ, SL_PROT_SQLI, 0);
-
-    let mut frame = BytesMut::with_capacity(pdu_size as usize);
-    sl_header.encode(&mut frame);
-    frame.put_slice(&body);
-    // `body` holds the password in clear; only the returned frame may keep a copy.
-    body.as_mut().zeroize();
-
-    Ok(frame)
+    Ok(())
 }
 
 /// Helper to get application path for IPC preamble (Tag 0x0074).
 fn get_ipc_app_path() -> String {
-    if let Ok(p) = std::env::var("SQLI_IPC_APP_PATH") {
-        if !p.is_empty() {
-            return p;
-        }
+    if let Ok(p) = std::env::var("SQLI_IPC_APP_PATH")
+        && !p.is_empty()
+    {
+        return p;
     }
 
     #[cfg(windows)]
@@ -267,10 +267,7 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
 
     // Variable fields
     // Server name: len(2) + name + NUL
-    let srv_bytes = params.server.as_bytes();
-    body.put_u16((srv_bytes.len() + 1) as u16);
-    body.put_slice(srv_bytes);
-    body.put_u8(0);
+    put_nul_terminated(&mut body, params.server.as_bytes(), "server name")?;
 
     // Tag 0x006B: tag + zero(4) + PID(4) + zero(4)
     body.put_u16(0x006B);
@@ -285,12 +282,14 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
             #[cfg(unix)]
             {
                 let mut buf = [0u8; 256];
-                let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-                if rc == 0 {
-                    let c_str = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char) };
-                    c_str.to_string_lossy().to_string()
-                } else {
-                    "localhost".to_string()
+                // SAFETY: `buf` is a live, writable array and `gethostname` writes at most
+                // `buf.len()` bytes into it.
+                let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+                // POSIX leaves a truncated name without NUL; read up to the first NUL inside
+                // `buf` instead of trusting one to be there.
+                match std::ffi::CStr::from_bytes_until_nul(&buf) {
+                    Ok(c_str) if rc == 0 => c_str.to_string_lossy().to_string(),
+                    _ => "localhost".to_string(),
                 }
             }
             #[cfg(not(unix))]
@@ -299,19 +298,14 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
             }
         }
     };
-    let host_bytes = hostname.as_bytes();
-    body.put_u16((host_bytes.len() + 1) as u16);
-    body.put_slice(host_bytes);
-    body.put_slice(&[0, 0, 0]);
+    put_nul_terminated(&mut body, hostname.as_bytes(), "hostname")?;
+    body.put_slice(&[0, 0]);
 
     // CWD: len(2) + path + NUL
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".into());
-    let cwd_bytes = cwd.as_bytes();
-    body.put_u16((cwd_bytes.len() + 1) as u16);
-    body.put_slice(cwd_bytes);
-    body.put_u8(0);
+    put_nul_terminated(&mut body, cwd.as_bytes(), "working directory")?;
 
     // Tag 0x006E: value = 2
     body.put_u16(0x006E);
@@ -324,7 +318,7 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
     let tag74_len = 4 + 4 + 2 + app_bytes.len() + 1;
 
     body.put_u16(0x0074);
-    body.put_u16(tag74_len as u16);
+    body.put_u16(wire_len(tag74_len, "IPC tag 0x0074")?);
     body.put_u16(0x0000);
     body.put_u16(if legacy_style { 0x03E8 } else { 0x03E7 });
     body.put_slice(&[0, 0]);
@@ -333,9 +327,7 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
     } else {
         body.put_slice(&[0x03, 0xDD]);
     }
-    body.put_u16((app_bytes.len() + 1) as u16);
-    body.put_slice(app_bytes);
-    body.put_u8(0);
+    put_nul_terminated(&mut body, app_bytes, "application path")?;
 
     // End marker
     body.put_u16(0x007F);
@@ -350,13 +342,8 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
     let full_len = 10 + text_header.len() + b64_body.len() + 1;
     let rest_len = full_len - 4;
 
-    let mut magic_header_bin = [0u8; 6];
-    magic_header_bin[0] = ((rest_len >> 8) & 0xFF) as u8;
-    magic_header_bin[1] = (rest_len & 0xFF) as u8;
-    magic_header_bin[2] = 0x01;
-    magic_header_bin[3] = 0x3D;
-    magic_header_bin[4] = 0x00;
-    magic_header_bin[5] = 0x00;
+    let [len_hi, len_lo] = wire_len(rest_len, "IPC preamble")?.to_be_bytes();
+    let magic_header_bin = [len_hi, len_lo, 0x01, 0x3D, 0x00, 0x00];
 
     let magic_b64 = crate::protocol::asc::encode_ipc_b64(&magic_header_bin);
     if magic_b64.len() != 8 {
@@ -397,8 +384,8 @@ pub fn parse_conacc_body(body: &[u8]) -> Result<ServerCapabilities> {
         for _ in 0..3 {
             skip_counted(body, &mut pos)?;
         }
-        let cap = body.get(pos..pos.checked_add(4)?)?;
-        caps.cap_1 = i32::from_be_bytes([cap[0], cap[1], cap[2], cap[3]]);
+        let cap = body.get(pos..)?.first_chunk::<4>()?;
+        caps.cap_1 = i32::from_be_bytes(*cap);
         pos += 4;
         skip(body, &mut pos, 10)
     })();
@@ -407,10 +394,12 @@ pub fn parse_conacc_body(body: &[u8]) -> Result<ServerCapabilities> {
     }
 
     // Scan forward for tag 102 to check svcError.
-    while let Some(window) = pos.checked_add(8).and_then(|end| body.get(pos..end)) {
-        let tag = u16::from_be_bytes([window[0], window[1]]);
+    while let Some(&[tag_hi, tag_lo, _, _, _, _, err_hi, err_lo]) =
+        body.get(pos..).and_then(<[u8]>::first_chunk::<8>)
+    {
+        let tag = u16::from_be_bytes([tag_hi, tag_lo]);
         if tag == 102 {
-            let svc_error = i16::from_be_bytes([window[6], window[7]]);
+            let svc_error = i16::from_be_bytes([err_hi, err_lo]);
             if svc_error != 0 {
                 return Err(Error::Authentication(format!(
                     "Server rejected connection with svcError: {svc_error}"
@@ -437,8 +426,8 @@ fn skip(body: &[u8], pos: &mut usize, n: usize) -> Option<()> {
 /// Skips a `[u16 length][data]` field. As in libsqli, the length is consumed even when its
 /// data overruns the body.
 fn skip_counted(body: &[u8], pos: &mut usize) -> Option<()> {
-    let len = body.get(*pos..pos.checked_add(2)?)?;
-    let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+    let len = body.get(*pos..)?.first_chunk::<2>()?;
+    let len = usize::from(u16::from_be_bytes(*len));
     *pos += 2;
     skip(body, pos, len)
 }
@@ -456,7 +445,15 @@ pub fn build_sq_protocols_packet() -> BytesMut {
 }
 
 /// Builds the `SQ_INFO` environment variables packet.
+#[expect(
+    clippy::expect_used,
+    reason = "the entries are the two short literals in write_sq_info; every length fits in u16"
+)]
 pub fn build_sq_info_packet() -> BytesMut {
+    write_sq_info().expect("SQ_INFO literals fit the 16-bit wire lengths")
+}
+
+fn write_sq_info() -> Result<BytesMut> {
     let envs: &[(&str, &str)] = &[
         ("DBTEMP", "/tmp"),
         ("SUBQCACHE SZ", "10"),
@@ -478,25 +475,23 @@ pub fn build_sq_info_packet() -> BytesMut {
     let mut buf = BytesMut::with_capacity(64);
     buf.put_u16(Opcode::Info as u16); // 81
     buf.put_u16(6); // item_type = 6
-    buf.put_u16(tot_len as u16);
-    buf.put_u16(max_name as u16);
-    buf.put_u16(max_val as u16);
+    buf.put_u16(wire_len(tot_len, "SQ_INFO")?);
+    buf.put_u16(wire_len(max_name, "SQ_INFO name")?);
+    buf.put_u16(wire_len(max_val, "SQ_INFO value")?);
 
     for (k, v) in envs {
-        buf.put_u16(k.len() as u16);
-        buf.put_slice(k.as_bytes());
-        if k.len() % 2 != 0 { buf.put_u8(0); }
+        put_counted(&mut buf, k.as_bytes(), "SQ_INFO name")?;
+        if !k.len().is_multiple_of(2) { buf.put_u8(0); }
 
-        buf.put_u16(v.len() as u16);
-        buf.put_slice(v.as_bytes());
-        if v.len() % 2 != 0 { buf.put_u8(0); }
+        put_counted(&mut buf, v.as_bytes(), "SQ_INFO value")?;
+        if !v.len().is_multiple_of(2) { buf.put_u8(0); }
     }
 
     buf.put_u16(0); // end_name
     buf.put_u16(0); // end_val
     buf.put_u16(Opcode::Eot as u16); // chained SQ_EOT
 
-    buf
+    Ok(buf)
 }
 
 /// Builds the `SQ_DBOPEN` packet.
@@ -592,6 +587,15 @@ mod tests {
         assert_eq!(packet.len(), 16);
         assert_eq!(u16::from_be_bytes([packet[0], packet[1]]), Opcode::Protocols as u16);
         assert_eq!(u16::from_be_bytes([packet[14], packet[15]]), Opcode::Eot as u16);
+    }
+
+    #[test]
+    fn sq_info_packet_bytes() {
+        let mut expected = vec![0, 81, 0, 6, 0, 40, 0, 12, 0, 4];
+        expected.extend_from_slice(b"\x00\x06DBTEMP\x00\x04/tmp");
+        expected.extend_from_slice(b"\x00\x0cSUBQCACHE SZ\x00\x0210");
+        expected.extend_from_slice(&[0, 0, 0, 0, 0, 12]);
+        assert_eq!(build_sq_info_packet(), expected);
     }
 
     #[test]

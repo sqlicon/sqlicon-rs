@@ -10,99 +10,78 @@ pub const fn pad_even(n: usize) -> usize {
     (n + 1) & !1
 }
 
+/// The 2-byte length prefix of an ASC string, or OutOfRange above 65535 bytes.
+fn asc_len(s: &str) -> Result<u16> {
+    u16::try_from(s.len()).map_err(|_| Error::OutOfRange("String length exceeds 65535".into()))
+}
+
+/// Writes `[2-byte BE length][content bytes]` and `pad` zero bytes to the start of `buf`.
+/// Returns the bytes written, or BufferTooSmall (and writes nothing) if `buf` is short.
+fn write_asc_to_slice(buf: &mut [u8], s: &str, len: u16, pad: usize) -> Result<usize> {
+    let needed = 2 + s.len() + pad;
+    let available = buf.len();
+    let Some(out) = buf.get_mut(..needed) else {
+        return Err(Error::BufferTooSmall { needed, available });
+    };
+    let (prefix, rest) = out.split_at_mut(2);
+    let (content, padding) = rest.split_at_mut(s.len());
+    prefix.copy_from_slice(&len.to_be_bytes());
+    content.copy_from_slice(s.as_bytes());
+    padding.fill(0);
+    Ok(needed)
+}
+
 /// Encodes a string as `[2-byte BE length][content bytes]`.
 pub fn encode_asc_str_to_slice(buf: &mut [u8], s: &str) -> Result<usize> {
-    let slen = s.len();
-    if slen > 0xFFFF {
-        return Err(Error::OutOfRange("String length exceeds 65535".into()));
-    }
-    let needed = 2 + slen;
-    if buf.len() < needed {
-        return Err(Error::BufferTooSmall {
-            needed,
-            available: buf.len(),
-        });
-    }
-
-    buf[0] = ((slen >> 8) & 0xFF) as u8;
-    buf[1] = (slen & 0xFF) as u8;
-    buf[2..2 + slen].copy_from_slice(s.as_bytes());
-
-    Ok(needed)
+    let len = asc_len(s)?;
+    write_asc_to_slice(buf, s, len, 0)
 }
 
 /// Encodes a string into `BufMut` as `[2-byte BE length][content bytes]`.
 pub fn encode_asc_str<B: BufMut>(buf: &mut B, s: &str) -> Result<usize> {
-    let slen = s.len();
-    if slen > 0xFFFF {
-        return Err(Error::OutOfRange("String length exceeds 65535".into()));
-    }
-    buf.put_u16(slen as u16);
+    let len = asc_len(s)?;
+    buf.put_u16(len);
     buf.put_slice(s.as_bytes());
-    Ok(2 + slen)
+    Ok(2 + s.len())
 }
 
 /// Encodes a string as `[2-byte BE length][content bytes][pad byte if odd]`.
 /// The total length is always even.
 pub fn encode_asc_str_padded_to_slice(buf: &mut [u8], s: &str) -> Result<usize> {
-    let slen = s.len();
-    if slen > 0xFFFF {
-        return Err(Error::OutOfRange("String length exceeds 65535".into()));
-    }
-    let payload = 2 + slen;
-    let total = pad_even(payload);
-
-    if buf.len() < total {
-        return Err(Error::BufferTooSmall {
-            needed: total,
-            available: buf.len(),
-        });
-    }
-
-    buf[0] = ((slen >> 8) & 0xFF) as u8;
-    buf[1] = (slen & 0xFF) as u8;
-    buf[2..2 + slen].copy_from_slice(s.as_bytes());
-
-    if slen % 2 != 0 {
-        buf[payload] = 0;
-    }
-
-    Ok(total)
+    let len = asc_len(s)?;
+    write_asc_to_slice(buf, s, len, usize::from(!s.len().is_multiple_of(2)))
 }
 
 /// Encodes a string into `BufMut` as `[2-byte BE length][content bytes][pad byte if odd]`.
 pub fn encode_asc_str_padded<B: BufMut>(buf: &mut B, s: &str) -> Result<usize> {
-    let slen = s.len();
-    if slen > 0xFFFF {
-        return Err(Error::OutOfRange("String length exceeds 65535".into()));
-    }
-    buf.put_u16(slen as u16);
+    let len = asc_len(s)?;
+    buf.put_u16(len);
     buf.put_slice(s.as_bytes());
-    if slen % 2 != 0 {
-        buf.put_u8(0);
-        Ok(2 + slen + 1)
+    if s.len().is_multiple_of(2) {
+        Ok(2 + s.len())
     } else {
-        Ok(2 + slen)
+        buf.put_u8(0);
+        Ok(2 + s.len() + 1)
     }
 }
 
 /// Decodes an ASC string from a slice `[2-byte BE length][content bytes]`.
 pub fn decode_asc_str_from_slice(buf: &[u8]) -> Result<(&str, usize)> {
-    if buf.len() < 2 {
+    let Some((&[hi, lo], rest)) = buf.split_first_chunk::<2>() else {
         return Err(Error::BufferTooSmall {
             needed: 2,
             available: buf.len(),
         });
-    }
-    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    };
+    let len = usize::from(u16::from_be_bytes([hi, lo]));
     let total = 2 + len;
-    if buf.len() < total {
+    let Some(content) = rest.get(..len) else {
         return Err(Error::BufferTooSmall {
             needed: total,
             available: buf.len(),
         });
-    }
-    let s = std::str::from_utf8(&buf[2..total])
+    };
+    let s = std::str::from_utf8(content)
         .map_err(|e| Error::Protocol(format!("Invalid UTF-8 in ASC string: {e}")))?;
     Ok((s, total))
 }
@@ -234,27 +213,38 @@ mod tests {
 /// Informix's `onipcstr` preamble uses a non-standard Base64 alphabet:
 /// `.` in place of `+` and `_` in place of `/`.
 /// Verified against dbaccess network packet traces.
-const INFORMIX_B64_ALPHA: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
+fn ipc_b64_char(sextet: u8) -> char {
+    char::from(match sextet & 0x3F {
+        v @ 0..=25 => b'A' + v,
+        v @ 26..=51 => b'a' + (v - 26),
+        v @ 52..=61 => b'0' + (v - 52),
+        62 => b'.',
+        _ => b'_',
+    })
+}
 
-/// Encodes binary data using Informix's custom Base64 alphabet (`.` and `_`).
+/// Encodes binary data using Informix's custom Base64 alphabet (`.` and `_`), without `=`
+/// padding.
 pub fn encode_ipc_b64(src: &[u8]) -> String {
     let mut out = String::with_capacity((src.len() * 4) / 3 + 4);
-    let mut i = 0;
-    while i + 2 < src.len() {
-        out.push(INFORMIX_B64_ALPHA[(src[i] >> 2) as usize] as char);
-        out.push(INFORMIX_B64_ALPHA[(((src[i] & 0x03) << 4) | (src[i + 1] >> 4)) as usize] as char);
-        out.push(INFORMIX_B64_ALPHA[(((src[i + 1] & 0x0F) << 2) | (src[i + 2] >> 6)) as usize] as char);
-        out.push(INFORMIX_B64_ALPHA[(src[i + 2] & 0x3F) as usize] as char);
-        i += 3;
-    }
-    if i < src.len() {
-        out.push(INFORMIX_B64_ALPHA[(src[i] >> 2) as usize] as char);
-        if i + 1 < src.len() {
-            out.push(INFORMIX_B64_ALPHA[(((src[i] & 0x03) << 4) | (src[i + 1] >> 4)) as usize] as char);
-            out.push(INFORMIX_B64_ALPHA[((src[i + 1] & 0x0F) << 2) as usize] as char);
-        } else {
-            out.push(INFORMIX_B64_ALPHA[((src[i] & 0x03) << 4) as usize] as char);
+    for chunk in src.chunks(3) {
+        match *chunk {
+            [a, b, c] => {
+                out.push(ipc_b64_char(a >> 2));
+                out.push(ipc_b64_char(((a & 0x03) << 4) | (b >> 4)));
+                out.push(ipc_b64_char(((b & 0x0F) << 2) | (c >> 6)));
+                out.push(ipc_b64_char(c));
+            }
+            [a, b] => {
+                out.push(ipc_b64_char(a >> 2));
+                out.push(ipc_b64_char(((a & 0x03) << 4) | (b >> 4)));
+                out.push(ipc_b64_char((b & 0x0F) << 2));
+            }
+            [a] => {
+                out.push(ipc_b64_char(a >> 2));
+                out.push(ipc_b64_char((a & 0x03) << 4));
+            }
+            _ => {}
         }
     }
     out
@@ -270,5 +260,25 @@ mod ipc_b64_tests {
         let data = [0b11111000, 0b00111111]; // 62, 63 in 6-bit parts
         let encoded = encode_ipc_b64(&data);
         assert!(encoded.contains('.') || encoded.contains('_'));
+    }
+
+    /// Every sextet maps to its alphabet character, and a 1- or 2-byte tail is encoded
+    /// without `=` padding.
+    #[test]
+    fn ipc_b64_alphabet_and_tails() {
+        let all_sextets = [
+            0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8b, 0x30, 0xd3, 0x8f, 0x41, 0x14,
+            0x93, 0x51, 0x55, 0x97, 0x61, 0x96, 0x9b, 0x71, 0xd7, 0x9f, 0x82, 0x18, 0xa3, 0x92,
+            0x59, 0xa7, 0xa2, 0x9a, 0xab, 0xb2, 0xdb, 0xaf, 0xc3, 0x1c, 0xb3, 0xd3, 0x5d, 0xb7,
+            0xe3, 0x9e, 0xbb, 0xf3, 0xdf, 0xbf,
+        ];
+        assert_eq!(
+            encode_ipc_b64(&all_sextets),
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._"
+        );
+        assert_eq!(encode_ipc_b64(b""), "");
+        assert_eq!(encode_ipc_b64(b"M"), "TQ");
+        assert_eq!(encode_ipc_b64(b"Ma"), "TWE");
+        assert_eq!(encode_ipc_b64(b"Man"), "TWFu");
     }
 }

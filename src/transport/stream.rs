@@ -129,6 +129,17 @@ async fn connect_tcp(host: &str, port: u16, io_timeout: Duration) -> Result<TcpS
     Err(last_err)
 }
 
+/// The `n` bytes a read reported into `chunk`, or `InvalidData` if a reader reported more
+/// than the buffer holds (which would break the `Read` contract).
+fn filled(chunk: &[u8], n: usize) -> std::io::Result<&[u8]> {
+    chunk.get(..n).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "read reported more bytes than its buffer holds",
+        )
+    })
+}
+
 async fn read_chunk(stream: &mut InnerStream, chunk: &mut [u8]) -> std::io::Result<usize> {
     match stream {
         InnerStream::Tcp(s) => s.read(chunk).await,
@@ -458,7 +469,10 @@ impl SqliStream {
             };
             match res {
                 Ok(0) => break,
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => match filled(&chunk, n) {
+                    Ok(data) => self.buf.extend_from_slice(data),
+                    Err(_) => break,
+                },
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => break,
             }
@@ -483,7 +497,7 @@ impl SqliStream {
                     "Connection closed by server while waiting for data",
                 )));
             }
-            self.buf.extend_from_slice(&chunk[..n]);
+            self.buf.extend_from_slice(filled(&chunk, n)?);
         }
         Ok(())
     }
@@ -521,10 +535,8 @@ impl SqliStream {
     pub async fn peek_array<const N: usize>(&mut self, timeout_ms: u64) -> Result<Option<[u8; N]>> {
         self.ensure_usable()?;
         self.try_fill_buf();
-        if self.buf.len() >= N {
-            let mut out = [0u8; N];
-            out.copy_from_slice(&self.buf[..N]);
-            return Ok(Some(out));
+        if let Some(out) = self.buf.first_chunk::<N>() {
+            return Ok(Some(*out));
         }
         if timeout_ms > 0 {
             let fut = async {
@@ -539,19 +551,13 @@ impl SqliStream {
                     if n == 0 {
                         break;
                     }
-                    self.buf.extend_from_slice(&chunk[..n]);
+                    self.buf.extend_from_slice(filled(&chunk, n)?);
                 }
                 std::io::Result::Ok(())
             };
             let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await;
         }
-        if self.buf.len() >= N {
-            let mut out = [0u8; N];
-            out.copy_from_slice(&self.buf[..N]);
-            Ok(Some(out))
-        } else {
-            Ok(None)
-        }
+        Ok(self.buf.first_chunk::<N>().copied())
     }
 
     pub async fn peek_u16(&mut self, timeout_ms: u64) -> Result<Option<u16>> {

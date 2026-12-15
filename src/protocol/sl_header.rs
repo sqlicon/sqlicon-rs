@@ -32,18 +32,17 @@ impl SlHeader {
 
     /// Encodes the SL header into a byte slice. Returns number of bytes written (6).
     pub fn encode_to_slice(&self, buf: &mut [u8]) -> Result<usize> {
-        if buf.len() < Self::SIZE {
+        let available = buf.len();
+        let Some(out) = buf.first_chunk_mut::<SL_HEADER_SIZE>() else {
             return Err(Error::BufferTooSmall {
                 needed: Self::SIZE,
-                available: buf.len(),
+                available,
             });
-        }
-        buf[0] = ((self.pdu_size >> 8) & 0xFF) as u8;
-        buf[1] = (self.pdu_size & 0xFF) as u8;
-        buf[2] = self.sl_type;
-        buf[3] = self.sl_attr;
-        buf[4] = ((self.sl_opts >> 8) & 0xFF) as u8;
-        buf[5] = (self.sl_opts & 0xFF) as u8;
+        };
+        let [size_hi, size_lo] = self.pdu_size.to_be_bytes();
+        let [opts_hi, opts_lo] = self.sl_opts.to_be_bytes();
+        let (sl_type, sl_attr) = (self.sl_type, self.sl_attr);
+        *out = [size_hi, size_lo, sl_type, sl_attr, opts_hi, opts_lo];
         Ok(Self::SIZE)
     }
 
@@ -57,16 +56,16 @@ impl SlHeader {
 
     /// Decodes the SL header from a byte slice.
     pub fn decode_from_slice(buf: &[u8]) -> Result<Self> {
-        if buf.len() < Self::SIZE {
+        let Some(&[size_hi, size_lo, sl_type, sl_attr, opts_hi, opts_lo]) =
+            buf.first_chunk::<SL_HEADER_SIZE>()
+        else {
             return Err(Error::BufferTooSmall {
                 needed: Self::SIZE,
                 available: buf.len(),
             });
-        }
-        let pdu_size = u16::from_be_bytes([buf[0], buf[1]]);
-        let sl_type = buf[2];
-        let sl_attr = buf[3];
-        let sl_opts = u16::from_be_bytes([buf[4], buf[5]]);
+        };
+        let pdu_size = u16::from_be_bytes([size_hi, size_lo]);
+        let sl_opts = u16::from_be_bytes([opts_hi, opts_lo]);
         Ok(Self {
             pdu_size,
             sl_type,
