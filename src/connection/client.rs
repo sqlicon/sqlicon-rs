@@ -864,7 +864,20 @@ impl Connection {
         if len % 2 != 0 {
             self.stream.drain(1).await?;
         }
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        Ok(self.server_text(&bytes))
+    }
+
+    /// Decodes server text (column, type and owner names, error message arguments) from the
+    /// database codeset. Bytes that are not valid there fall back to lossy UTF-8 rather than
+    /// an error, so a reply is never left half read.
+    fn server_text(&self, bytes: &[u8]) -> String {
+        match crate::types::charset::decode_wire_string(bytes, Some(&self.params.db_locale)) {
+            Ok(text) => text.into_owned(),
+            Err(err) => {
+                debug!("server text is not valid in DB_LOCALE ({err}); decoding it lossily");
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        }
     }
 
     /// Returns the effective fetch buffer size clamped to `[MIN_FETCH_BUF_SIZE, max]`
@@ -1089,7 +1102,7 @@ impl Connection {
                     let o_len = usize::from(self.stream.read_u16().await?);
                     let t_owner = if o_len > 0 {
                         let bytes = self.stream.read_bytes(o_len).await?;
-                        Some(String::from_utf8_lossy(&bytes).to_string())
+                        Some(self.server_text(&bytes))
                     } else {
                         None
                     };
@@ -1099,7 +1112,7 @@ impl Connection {
                     let n_len = usize::from(self.stream.read_u16().await?);
                     let t_name = if n_len > 0 {
                         let bytes = self.stream.read_bytes(n_len).await?;
-                        Some(String::from_utf8_lossy(&bytes).to_string())
+                        Some(self.server_text(&bytes))
                     } else {
                         None
                     };
@@ -1145,7 +1158,7 @@ impl Connection {
                     .position(|&b| b == 0)
                     .map(|p| start + p)
                     .unwrap_or(names_buf.len());
-                let n = String::from_utf8_lossy(&names_buf[start..end]).to_string();
+                let n = self.server_text(&names_buf[start..end]);
                 name_offset = (end + 1).min(names_buf.len());
                 n
             } else {
@@ -1210,7 +1223,7 @@ impl Connection {
             let o_len = usize::from(self.stream.read_u16().await?);
             let type_owner = if o_len > 0 {
                 let bytes = self.stream.read_bytes(o_len).await?;
-                Some(String::from_utf8_lossy(&bytes).to_string())
+                Some(self.server_text(&bytes))
             } else {
                 None
             };
@@ -1220,7 +1233,7 @@ impl Connection {
             let n_len = usize::from(self.stream.read_u16().await?);
             let type_name = if n_len > 0 {
                 let bytes = self.stream.read_bytes(n_len).await?;
-                Some(String::from_utf8_lossy(&bytes).to_string())
+                Some(self.server_text(&bytes))
             } else {
                 None
             };
