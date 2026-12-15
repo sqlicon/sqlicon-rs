@@ -157,6 +157,32 @@ async fn select_closes_once_and_drop_sends_nothing() {
     }
 }
 
+/// A query that fails while fetching (here -1213, a conversion error) still closes and
+/// releases its statement, as execute() does; nothing stays prepared on the server.
+#[tokio::test]
+async fn a_failing_query_still_releases_its_statement() {
+    let (mut conn, mut peer, _server) = connected(Protocols::default()).await;
+    let client = async {
+        let err = conn.query("SELECT 42 FROM t").await.unwrap_err();
+        drop(conn);
+        err
+    };
+    let prepare = [describe(2, 1, &[Col("c", INT, 4)]), done(0), eot()].concat();
+    let server = peer.serve(move |request| match command(request) {
+        op::PREPARE => prepare.clone(),
+        op::NFETCH => [err(-1213, 0, ""), eot()].concat(),
+        op::CLOSE | op::RELEASE => eot(),
+        _ => [done(0), eot()].concat(),
+    });
+    let (error, requests) = tokio::join!(client, server);
+    assert!(
+        matches!(error, Error::Server { sqlcode: -1213, .. }),
+        "{error:?}"
+    );
+    assert_eq!(count(&requests, op::RELEASE), 1);
+    assert_eq!(command(requests.last().unwrap()), op::RELEASE);
+}
+
 #[tokio::test]
 async fn prepare_reply_without_describe_discards_the_connection() {
     for streamed in [false, true] {

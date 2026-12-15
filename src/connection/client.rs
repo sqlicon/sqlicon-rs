@@ -2327,7 +2327,27 @@ impl Connection {
         let stmt = self.prepare_with_autobegin(sql).await?;
         let stmt_id = stmt.id();
         let columns = stmt.columns_unchecked().to_vec();
+        match self.query_prepared(stmt_id, columns).await {
+            Ok(result) => {
+                self.close_statement(stmt_id).await?;
+                Ok(result)
+            }
+            Err(err) => {
+                // Best-effort release of the server statement handle, as in execute(); the
+                // query error takes precedence if closing also fails.
+                let _ = self.close_statement(stmt_id).await;
+                Err(err)
+            }
+        }
+    }
 
+    /// Opens the cursor of the prepared statement `stmt_id`, fetches every row and
+    /// materializes legacy LOB columns; the caller closes and releases the statement.
+    async fn query_prepared(
+        &mut self,
+        stmt_id: u16,
+        columns: Vec<ColumnInfo>,
+    ) -> Result<QueryResult> {
         // 1. Open cursor
         self.open_cursor(stmt_id, false).await?;
 
@@ -2374,7 +2394,6 @@ impl Connection {
         // Materialize legacy BYTE/TEXT locators while the cursor is still open (matching
         // libsqli's `has_lobs` guard that defers `sqli_stmt_close_release`), then close.
         self.materialize_lob_columns(stmt_id, &mut all_rows).await?;
-        self.close_statement(stmt_id).await?;
         Ok(QueryResult::new(columns, all_rows, rows_affected, generated_serial, last_warnings))
     }
 
