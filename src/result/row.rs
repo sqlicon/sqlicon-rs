@@ -18,6 +18,8 @@ pub struct Row {
     /// and every later one cannot be located in `tuple_data`.
     pub(crate) layout_error: Option<(usize, String)>,
     pub(crate) db_locale: Option<String>,
+    /// Remove trailing spaces from character values in the text getters (libsqli default).
+    pub(crate) trim_trailing_spaces: bool,
     /// Materialized legacy BYTE/TEXT column values, indexed by column position. `tuple_data`
     /// only ever carries the opaque 56-byte LOB locator descriptor for these columns (that's
     /// what the server puts on the wire in the row's TUPLE data); the actual bytes require a
@@ -46,7 +48,31 @@ impl Row {
             col_offsets,
             layout_error,
             db_locale,
+            trim_trailing_spaces: true,
             materialized_lobs,
+        }
+    }
+
+    /// Sets whether the text getters remove trailing spaces from character values.
+    pub(crate) fn set_trim_trailing_spaces(&mut self, enabled: bool) {
+        self.trim_trailing_spaces = enabled;
+    }
+
+    /// Applies the trailing-space rule: only spaces, only for CHAR, NCHAR, VARCHAR,
+    /// NVARCHAR and LVARCHAR (libsqli `sqli_is_stringy_type`), and only when enabled.
+    fn trim_text<'t>(&self, col_type: ColumnType, text: &'t str) -> &'t str {
+        let stringy = matches!(
+            col_type,
+            ColumnType::Char
+                | ColumnType::NChar
+                | ColumnType::VarChar
+                | ColumnType::NVarChar
+                | ColumnType::LVarChar
+        );
+        if self.trim_trailing_spaces && stringy {
+            text.trim_end_matches(' ')
+        } else {
+            text
         }
     }
 
@@ -455,9 +481,10 @@ impl Row {
         }
     }
 
-    /// Returns a character column (CHAR, NCHAR, VARCHAR, NVARCHAR, LVARCHAR, or a
-    /// materialized TEXT/BYTE) as a borrowed `&str` with trailing spaces removed, or `None`
-    /// if NULL.
+    /// Returns a character column (CHAR, NCHAR, VARCHAR, NVARCHAR, LVARCHAR, a collection or
+    /// ROW value, or a materialized TEXT/BYTE) as a borrowed `&str`, or `None` if NULL.
+    /// Trailing spaces of CHAR..LVARCHAR values are removed unless the connection turned
+    /// that off ([`Connection::set_trim_trailing_spaces`](crate::Connection::set_trim_trailing_spaces)).
     ///
     /// For non-UTF-8 database charsets (e.g. CP1252), and for DECIMAL, DATE, DATETIME or
     /// INTERVAL as text, use [`get_string`](Self::get_string).
@@ -468,18 +495,20 @@ impl Row {
     /// index.
     pub fn get_str(&self, index: usize) -> Result<Option<&str>> {
         self.require_text_column(index)?;
+        let col_type = self.column_checked(index)?.col_type;
         let raw = match self.get_raw_column(index)? {
             Some(r) => r,
             None => return Ok(None),
         };
         let s = std::str::from_utf8(raw)
             .map_err(|e| Error::Protocol(format!("Invalid UTF-8 in column {index}: {e}")))?;
-        Ok(Some(s.trim_end()))
+        Ok(Some(self.trim_text(col_type, s)))
     }
 
     /// Returns the column value as text, or `None` if NULL, like libsqli's
     /// `sqli_result_get_string_len`: character columns and materialized TEXT/BYTE are decoded
-    /// from the server's character set (`DB_LOCALE`) with trailing spaces removed; DECIMAL,
+    /// from the server's character set (`DB_LOCALE`), with trailing spaces of CHAR..LVARCHAR
+    /// values removed as in [`get_str`](Self::get_str); DECIMAL,
     /// MONEY, DATE, DATETIME and INTERVAL are formatted.
     ///
     /// # Errors
@@ -511,7 +540,7 @@ impl Row {
         };
 
         let decoded = crate::types::charset::decode_wire_string(raw, self.db_locale.as_deref())?;
-        Ok(Some(decoded.trim_end().to_string()))
+        Ok(Some(self.trim_text(col.col_type, &decoded).to_string()))
     }
 
     /// Fails with [`Error::TypeMismatch`] unless the column holds character data.

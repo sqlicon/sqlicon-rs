@@ -221,6 +221,29 @@ fn parse_eot_wait_ms(value: Option<&str>) -> u64 {
     }
 }
 
+/// libsqli's trailing-space default: on, then `SQLI_TRIM_TRAILING_SPACES`, then
+/// `IFX_TRIMTRAILINGSPACES`; each overrides only with a recognised boolean value.
+fn trim_trailing_spaces_from_env() -> bool {
+    ["SQLI_TRIM_TRAILING_SPACES", "IFX_TRIMTRAILINGSPACES"]
+        .iter()
+        .fold(true, |current, name| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| parse_bool_value(&v))
+                .unwrap_or(current)
+        })
+}
+
+/// Parses `1/true/yes/on` and `0/false/no/off` (case-insensitive), as libsqli's
+/// `parse_bool_env_default`; anything else is `None`.
+fn parse_bool_value(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn eot_wait_ms_from_env() -> u64 {
     let value = std::env::var(EOT_WAIT_ENV).ok();
     parse_eot_wait_ms(value.as_deref())
@@ -612,7 +635,7 @@ impl Connection {
                 autocommit: true,
                 in_batch: false,
                 cursor_holdability: CursorHoldability::CloseAtCommit,
-                trim_trailing_spaces: true,
+                trim_trailing_spaces: trim_trailing_spaces_from_env(),
                 strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
                 eot_wait_ms: eot_wait_ms_from_env(),
                 lo_create_fphandle: 0,
@@ -657,7 +680,7 @@ impl Connection {
             autocommit: true,
             in_batch: false,
             cursor_holdability: CursorHoldability::CloseAtCommit,
-            trim_trailing_spaces: true,
+            trim_trailing_spaces: trim_trailing_spaces_from_env(),
             strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
             eot_wait_ms: eot_wait_ms_from_env(),
             lo_create_fphandle: 0,
@@ -684,12 +707,15 @@ impl Connection {
         self.cursor_holdability = holdability;
     }
 
-    /// Returns whether trailing spaces on character columns are trimmed by default.
+    /// Returns whether the text getters of rows fetched from now on remove trailing spaces
+    /// from CHAR, NCHAR, VARCHAR, NVARCHAR and LVARCHAR values. Defaults to on, overridable
+    /// with `SQLI_TRIM_TRAILING_SPACES` and then `IFX_TRIMTRAILINGSPACES`, as libsqli.
     pub fn trim_trailing_spaces(&self) -> bool {
         self.trim_trailing_spaces
     }
 
-    /// Configures whether trailing spaces on character columns are trimmed.
+    /// Configures whether rows fetched from now on trim trailing spaces of character values
+    /// (see [`trim_trailing_spaces`](Self::trim_trailing_spaces)).
     pub fn set_trim_trailing_spaces(&mut self, enabled: bool) {
         self.trim_trailing_spaces = enabled;
     }
@@ -1357,11 +1383,12 @@ impl Connection {
                     if tuple_size % 2 != 0 {
                         self.stream.drain(1).await?;
                     }
-                    let row = Row::with_locale(
+                    let mut row = Row::with_locale(
                         tuple_bytes.to_vec(),
                         turn.columns.clone(),
                         Some(self.params.db_locale.clone()),
                     );
+                    row.set_trim_trailing_spaces(self.trim_trailing_spaces);
                     turn.rows.push(row);
                 }
                 15 => {
@@ -1517,11 +1544,12 @@ impl Connection {
                     if tuple_size % 2 != 0 {
                         self.stream.drain(1).await?;
                     }
-                    let row = Row::with_locale(
+                    let mut row = Row::with_locale(
                         tuple_bytes.to_vec(),
                         cols.clone(),
                         Some(self.params.db_locale.clone()),
                     );
+                    row.set_trim_trailing_spaces(self.trim_trailing_spaces);
                     turn.generated_keys_rows.push(row);
                 }
                 SQ_REASSOC => {
@@ -4716,6 +4744,19 @@ pub(crate) mod protocol_hardening_tests {
         let mut probe = [0u8; 2];
         let sent = tokio::time::timeout(limit, server_io.read(&mut probe)).await;
         assert!(sent.is_err(), "a discarded connection wrote to the server");
+    }
+
+    #[test]
+    fn boolean_env_values_parse_like_libsqli() {
+        for v in ["1", "true", "YES", "On"] {
+            assert_eq!(parse_bool_value(v), Some(true), "{v}");
+        }
+        for v in ["0", "False", "no", "OFF"] {
+            assert_eq!(parse_bool_value(v), Some(false), "{v}");
+        }
+        for v in ["", "2", "maybe"] {
+            assert_eq!(parse_bool_value(v), None, "{v}");
+        }
     }
 
     #[tokio::test]
