@@ -1686,10 +1686,7 @@ impl Connection {
                         turn.generated_serial = Some(generated);
                     }
                 }
-                99 => {
-                    // SQ_XACTSTAT
-                    self.stream.drain(6).await?;
-                }
+                99 => self.read_xactstat().await?,
                 125 => {
                     // SQ_IDESCRIBE (server input parameter descriptor)
                     turn.input_descriptor = Some(self.read_input_describe_payload().await?);
@@ -2759,6 +2756,45 @@ impl Connection {
         }
     }
 
+    /// Reads an `SQ_XACTSTAT` notice (event, new level, old level; the Informix client's
+    /// `_sqg_txstate`) and follows the server's transaction state, see
+    /// [`apply_xactstat`](Self::apply_xactstat).
+    async fn read_xactstat(&mut self) -> Result<()> {
+        let event = self.stream.read_u16().await?;
+        let new_level = self.stream.read_u16().await?;
+        let _old_level = self.stream.read_u16().await?;
+        self.apply_xactstat(event, new_level);
+        Ok(())
+    }
+
+    /// Follows a transaction change the server reports in `SQ_XACTSTAT`: event 0 begins a
+    /// transaction (new level 1), 1 commits and 2 rolls back (new level 0), as captured
+    /// from 14.10. This catches changes the client did not ask for, such as a `ROLLBACK
+    /// WORK` inside a procedure or a rollback the server forces; otherwise `in_transaction`
+    /// stays `true` and the next `commit()` fails with -255. An ANSI database always has a
+    /// transaction open, so its bookkeeping is left alone.
+    fn apply_xactstat(&mut self, event: u16, new_level: u16) {
+        const XACT_ROLLBACK: u16 = 2;
+        debug!("SQ_XACTSTAT: event {event}, new level {new_level}");
+        if self.ansi_mode {
+            return;
+        }
+        if new_level == 0 {
+            if self.in_transaction {
+                self.in_transaction = false;
+                self.state = ConnectionState::Ready;
+                self.forget_cursors_closed_by(if event == XACT_ROLLBACK {
+                    STMT_ROLLBACK_WORK
+                } else {
+                    STMT_COMMIT_WORK
+                });
+            }
+        } else if !self.in_transaction {
+            self.in_transaction = true;
+            self.state = ConnectionState::InTransaction;
+        }
+    }
+
     /// Records the end of a transaction by COMMIT (`STMT_COMMIT_WORK`) or ROLLBACK. In an
     /// ANSI-compliant database the next transaction starts implicitly, so the connection
     /// stays in a transaction.
@@ -3787,7 +3823,7 @@ impl Connection {
             match op {
                 Opcode::DbopenFlags => self.stream.drain(2).await?,
                 Opcode::Eot => {}
-                Opcode::Xactstat => self.stream.drain(6).await?,
+                Opcode::Xactstat => self.read_xactstat().await?,
                 Opcode::Err => return Err(self.read_sq_err().await?),
                 other => break other,
             }
@@ -4988,6 +5024,38 @@ pub(crate) mod protocol_hardening_tests {
         server_io.shutdown().await.unwrap();
         let result = conn.dispatch_turn(TurnResult::default()).await;
         (conn, result)
+    }
+
+    /// SQ_XACTSTAT moves the transaction state the way the server reports it (captured from
+    /// 14.10: event, new level, old level); an ANSI database keeps its open transaction.
+    #[tokio::test]
+    async fn xactstat_follows_the_servers_transaction_state() {
+        let notice = |event: u16, new_level: u16, old_level: u16| {
+            let mut wire = BytesMut::new();
+            wire.put_u16(Opcode::Xactstat as u16);
+            wire.put_u16(event);
+            wire.put_u16(new_level);
+            wire.put_u16(old_level);
+            put_done_and_eot(&mut wire, 0);
+            wire
+        };
+        for ansi in [false, true] {
+            let (client_io, mut server_io) = UnixStream::pair().unwrap();
+            let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+            conn.ansi_mode = ansi;
+            conn.in_transaction = true;
+            conn.open_cursors
+                .insert(3, CursorHoldability::HoldOverCommit);
+            server_io.write_all(&notice(2, 0, 1)).await.unwrap(); // rollback
+            conn.dispatch_turn(TurnResult::default()).await.unwrap();
+            assert_eq!(conn.in_transaction(), ansi, "ansi={ansi}");
+            assert_eq!(conn.open_cursors.is_empty(), !ansi, "ansi={ansi}");
+
+            conn.in_transaction = false;
+            server_io.write_all(&notice(0, 1, 0)).await.unwrap(); // begin
+            conn.dispatch_turn(TurnResult::default()).await.unwrap();
+            assert_eq!(conn.in_transaction(), !ansi, "ansi={ansi}");
+        }
     }
 
     /// libsqli's `test_dispatch_insertdone_exposes_generated_serial8`.

@@ -361,3 +361,49 @@ async fn test_live_batch_select_and_empty_items() {
     assert!(batch.items[1].status.is_err(), "empty item must fail");
     assert!(!conn.in_batch(), "batch must be closed afterwards");
 }
+
+/// A procedure that runs ROLLBACK WORK itself ends the transaction without the client asking
+/// for it. The server reports that in SQ_XACTSTAT; the connection must follow, or the next
+/// commit() fails with -255 (no transaction).
+#[tokio::test]
+async fn test_live_server_side_rollback_ends_the_transaction() {
+    let host = std::env::var("INFORMIX_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let params = ConnectParams::new(&host, "9089", "ol_iep")
+        .database("sqli_log_test")
+        .credentials("admin", "admin")
+        .locales("de_DE.1252", "de_DE.1252");
+    let mut conn = match Connection::connect(params).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Skipping live transaction test: cannot connect to engine ({e})");
+            return;
+        }
+    };
+    let proc_name = "p_xact_server_rollback";
+    let _ = conn.execute(&format!("DROP PROCEDURE {proc_name}")).await;
+    conn.execute(&format!(
+        "CREATE PROCEDURE {proc_name}() ROLLBACK WORK; END PROCEDURE"
+    ))
+    .await
+    .expect("create procedure");
+
+    conn.begin().await.expect("begin");
+    assert!(conn.in_transaction());
+    conn.execute(&format!("EXECUTE PROCEDURE {proc_name}()"))
+        .await
+        .expect("procedure with ROLLBACK WORK");
+    assert!(
+        !conn.in_transaction(),
+        "the server rolled the transaction back"
+    );
+    // A new transaction works as usual.
+    conn.begin()
+        .await
+        .expect("begin after the server-side rollback");
+    conn.commit().await.expect("commit");
+    assert!(!conn.in_transaction());
+
+    conn.execute(&format!("DROP PROCEDURE {proc_name}"))
+        .await
+        .expect("drop procedure");
+}
