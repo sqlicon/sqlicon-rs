@@ -427,7 +427,9 @@ pub struct Connection {
     /// Cached `SQ_GETROUTINE` handle for `function informix.ifx_lo_create(...)` plus the
     /// database name it was resolved for, as in libsqli's `sqli_conn_t` fastpath cache.
     lo_create_fphandle: i32,
-    lo_create_dbname: String,
+    /// The database name from `SQ_GETROUTINE`, kept as the server's raw bytes: it is sent
+    /// back unchanged in every `SQ_EXFPROUTINE`.
+    lo_create_dbname: Vec<u8>,
     /// Shared with any in-flight [`CancelOperation`]: bit `LC_PINNED` while a cancelable
     /// execute owns this connection, bit `LC_DISCARDED` permanently once a cancellation
     /// attempt has touched it. Persists for the connection's whole lifetime so a discarded
@@ -678,7 +680,7 @@ impl Connection {
                 strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
                 eot_wait_ms: eot_wait_ms_from_env(),
                 lo_create_fphandle: 0,
-                lo_create_dbname: String::new(),
+                lo_create_dbname: Vec::new(),
                 lifecycle: Arc::new(AtomicU8::new(0)),
                 open_cursors: HashMap::new(),
                 scroll_statements: HashSet::new(),
@@ -724,7 +726,7 @@ impl Connection {
             strict_protocol: env_bool(STRICT_PROTOCOL_ENV),
             eot_wait_ms: eot_wait_ms_from_env(),
             lo_create_fphandle: 0,
-            lo_create_dbname: String::new(),
+            lo_create_dbname: Vec::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
             open_cursors: HashMap::new(),
             scroll_statements: HashSet::new(),
@@ -3443,10 +3445,12 @@ impl Connection {
 
         let mut req = BytesMut::with_capacity(64 + IFX_LO_SPEC_SIZE + SBLOB_LOCATOR_MAX);
         req.put_u16(Opcode::Exfproutine as u16);
-        let dblen = dbname.len().min(127);
-        req.put_u16(u16::try_from(dblen).unwrap_or(127));
-        req.put_slice(dbname.as_bytes());
-        if (2 + dblen) & 1 != 0 {
+        // The name goes back exactly as SQ_GETROUTINE sent it: length and bytes must agree.
+        req.put_u16(u16::try_from(dbname.len()).map_err(|_| {
+            Error::Protocol("SQ_GETROUTINE database name exceeds the u16 length field".into())
+        })?);
+        req.put_slice(&dbname);
+        if !dbname.len().is_multiple_of(2) {
             req.put_u8(0);
         }
         req.put_i32(fp_handle);
@@ -3590,7 +3594,7 @@ impl Connection {
     /// Resolves and caches the fastpath routine handle for `informix.ifx_lo_create` via
     /// `SQ_GETROUTINE`, mirroring libsqli's `sqli_get_lo_create_fphandle`. The handle is
     /// cached for the connection's lifetime, as in `sqli_conn_t`.
-    async fn get_lo_create_fphandle(&mut self) -> Result<(i32, String)> {
+    async fn get_lo_create_fphandle(&mut self) -> Result<(i32, Vec<u8>)> {
         if self.lo_create_fphandle > 0 {
             return Ok((self.lo_create_fphandle, self.lo_create_dbname.clone()));
         }
@@ -3626,13 +3630,13 @@ impl Connection {
             )));
         }
 
-        let dblen = self.stream.read_u16().await? as usize;
-        let mut dbname = String::new();
-        if dblen > 0 {
-            let bytes = self.stream.read_bytes(dblen).await?;
-            dbname = String::from_utf8_lossy(&bytes).chars().take(127).collect();
-        }
-        if (2 + dblen) & 1 != 0 {
+        let dblen = usize::from(self.stream.read_u16().await?);
+        let dbname = if dblen > 0 {
+            self.stream.read_bytes(dblen).await?.to_vec()
+        } else {
+            Vec::new()
+        };
+        if !dblen.is_multiple_of(2) {
             self.stream.drain(1).await?;
         }
 
@@ -4292,7 +4296,7 @@ pub(crate) mod protocol_hardening_tests {
             strict_protocol: false,
             eot_wait_ms: 0,
             lo_create_fphandle: -1,
-            lo_create_dbname: String::new(),
+            lo_create_dbname: Vec::new(),
             lifecycle: Arc::new(AtomicU8::new(0)),
             open_cursors: HashMap::new(),
             scroll_statements: HashSet::new(),
@@ -5120,6 +5124,48 @@ pub(crate) mod protocol_hardening_tests {
         let _server = reply.await.unwrap();
         assert_eq!(snapshot.outcome, CancelOutcome::Executed);
         assert!(!conn.in_transaction());
+    }
+
+    /// The database name from SQ_GETROUTINE goes back byte for byte in SQ_EXFPROUTINE, with a
+    /// matching length: no 127-character cut, no UTF-8 conversion of database-codeset bytes.
+    #[tokio::test]
+    async fn sblob_create_echoes_the_getroutine_database_name_unchanged() {
+        use tokio::io::AsyncReadExt;
+        let (client_io, mut server_io) = UnixStream::pair().unwrap();
+        let mut conn = make_mock_connection(client_io, ConnectParams::default(), true);
+        // 201 bytes (odd, so padded), with ISO-8859-1 bytes that are not valid UTF-8.
+        let mut dbname = b"db_".to_vec();
+        dbname.extend_from_slice(&[0xE4; 198]);
+        let expected_name = dbname.clone();
+        let server = tokio::spawn(async move {
+            // SQ_GETROUTINE request: read until its closing SQ_EOT.
+            let mut request = Vec::new();
+            while !(request.len() > 8 && request.ends_with(&[0, 12])) {
+                request.push(server_io.read_u8().await.unwrap());
+            }
+            let mut reply = BytesMut::new();
+            reply.put_u16(Opcode::Getroutine as u16);
+            reply.put_u16(u16::try_from(dbname.len()).unwrap());
+            reply.put_slice(&dbname);
+            reply.put_u8(0); // pad
+            reply.put_i32(5); // routine handle
+            reply.put_u16(Opcode::Eot as u16);
+            server_io.write_all(&reply).await.unwrap();
+            // SQ_EXFPROUTINE header: opcode, name length, name, pad, handle.
+            let mut exfp = vec![0u8; 2 + 2 + dbname.len() + 1 + 4];
+            server_io.read_exact(&mut exfp).await.unwrap();
+            exfp
+        });
+        // The server closes after the header, so the call itself fails; only the bytes count.
+        let _ = conn
+            .sblob_create(SblobType::Blob, &SblobOptions::default())
+            .await;
+        let exfp = server.await.unwrap();
+        assert_eq!(exfp[..2], (Opcode::Exfproutine as u16).to_be_bytes());
+        assert_eq!(exfp[2..4], 201u16.to_be_bytes());
+        assert_eq!(exfp[4..205], expected_name[..]);
+        assert_eq!(exfp[205], 0, "pad byte");
+        assert_eq!(exfp[206..210], 5i32.to_be_bytes());
     }
 
     #[tokio::test]
