@@ -45,26 +45,26 @@ async fn fragmented_conacc_is_reassembled() {
 }
 
 #[tokio::test]
-async fn conrej_with_svc_error_is_an_authentication_failure() {
+async fn conrej_with_svc_error_is_the_servers_error() {
     let server = ScriptedServer::bind().await;
     let params = server.params();
     let script = async {
         let mut peer = server.accept().await;
         peer.read_sl_packet().await;
-        let conrej = support::sl_packet(SL_CONREJ, &support::conrej_body(255));
+        let conrej = support::sl_packet(SL_CONREJ, &support::conrej_body(-951));
         peer.send_fragmented(&conrej, 9).await;
         peer
     };
     let (conn, _peer) = tokio::join!(Connection::connect(params), script);
     let err = conn.err().expect("CONREJ must fail the connect");
     assert!(
-        matches!(&err, Error::Authentication(m) if m.contains("255")),
+        matches!(&err, Error::Server { sqlcode: -951, .. }),
         "{err:?}"
     );
 }
 
 #[tokio::test]
-async fn soft_conrej_then_hangup_names_the_conrej() {
+async fn conrej_without_a_reason_is_still_a_rejection() {
     let server = ScriptedServer::bind().await;
     let params = server.params();
     let script = async {
@@ -72,13 +72,13 @@ async fn soft_conrej_then_hangup_names_the_conrej() {
         peer.read_sl_packet().await;
         peer.send(&support::sl_packet(SL_CONREJ, &support::conrej_body(0)))
             .await;
-        // libsqli continues after svcError 0; the server then hangs up.
-        drop(peer);
+        // The client must not go on to SQ_PROTOCOLS: it closes without another byte.
+        assert!(peer.read_to_end().await.is_empty());
     };
     let (conn, ()) = tokio::join!(Connection::connect(params), script);
-    let err = conn.err().expect("the hangup must fail the connect");
+    let err = conn.err().expect("CONREJ must fail the connect");
     assert!(
-        matches!(&err, Error::Io(e) if e.to_string().contains("CONREJ (svcError=0)")),
+        matches!(&err, Error::Authentication(m) if m.contains("CONREJ")),
         "{err:?}"
     );
 }

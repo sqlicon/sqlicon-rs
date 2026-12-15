@@ -376,8 +376,8 @@ pub fn build_ipc_preamble(params: &ConnectParams) -> Result<Vec<u8>> {
 /// from there, so a rejection is never mistaken for an acceptance.
 ///
 /// # Errors
-/// Returns [`Error::Protocol`] for a body shorter than 4 bytes and
-/// [`Error::Authentication`] when the server reports a non-zero `svcError`.
+/// Returns [`Error::Protocol`] for a body shorter than 4 bytes and [`Error::Server`] with
+/// the `svcError` as SQLCODE when the server reports one; see [`read_svc_error`].
 pub fn parse_conacc_body(body: &[u8]) -> Result<ServerCapabilities> {
     if body.len() < 4 {
         return Err(Error::Protocol("CONACC body too short".into()));
@@ -404,18 +404,15 @@ pub fn parse_conacc_body(body: &[u8]) -> Result<ServerCapabilities> {
     }
 
     // Scan forward for tag 102 to check svcError.
-    while let Some(&[tag_hi, tag_lo, _, _, _, _, err_hi, err_lo]) =
-        body.get(pos..).and_then(<[u8]>::first_chunk::<8>)
-    {
-        let tag = u16::from_be_bytes([tag_hi, tag_lo]);
+    while let Some(field) = body.get(pos..).filter(|rest| rest.len() >= SVC_ERROR_END) {
+        let tag = field
+            .first_chunk::<2>()
+            .map_or(0, |t| u16::from_be_bytes(*t));
         if tag == 102 {
-            let svc_error = i16::from_be_bytes([err_hi, err_lo]);
-            if svc_error != 0 {
-                return Err(Error::Authentication(format!(
-                    "Server rejected connection with svcError: {svc_error}"
-                )));
-            }
-            break;
+            return match read_svc_error(field) {
+                Some(err) => Err(err),
+                None => Ok(caps),
+            };
         }
         if tag == TAG_END {
             break;
@@ -424,6 +421,50 @@ pub fn parse_conacc_body(body: &[u8]) -> Result<ServerCapabilities> {
     }
 
     Ok(caps)
+}
+
+/// Offset of `svcError` (i16) from the start of tag 102. Before it sit a 4-byte and a
+/// 2-byte field that every captured rejection leaves zero.
+const SVC_ERROR_AT: usize = 8;
+/// End of `svcError`, the shortest tag 102 field the scan looks at.
+const SVC_ERROR_END: usize = SVC_ERROR_AT + 2;
+/// Offset of the length (u16) of the reason text, which follows the text directly
+/// without padding. Between `svcError` and the length sit four 2-byte fields whose
+/// meaning is unknown.
+const SVC_TEXT_LEN_AT: usize = 18;
+
+/// Reads the tag 102 field that starts `field`, as captured from rejections by Informix
+/// 14.10 (all big endian):
+///
+/// ```text
+/// +0  00 66           tag 102
+/// +2  i32, +6 i16     zero in every capture
+/// +8  i16             svcError, e.g. -761, -951, -27010
+/// +10 4 x u16         unknown
+/// +18 u16 len, text   reason: the right server name for -761, user@host for -951
+/// ```
+///
+/// Returns `None` for `svcError` 0, else the error as [`Error::Server`] with the reason
+/// text as its message, which fills in the catalog text.
+fn read_svc_error(field: &[u8]) -> Option<Error> {
+    let code = field
+        .get(SVC_ERROR_AT..SVC_ERROR_END)?
+        .first_chunk::<2>()
+        .map(|c| i16::from_be_bytes(*c))
+        .filter(|&code| code != 0)?;
+    let reason = field
+        .get(SVC_TEXT_LEN_AT..)
+        .and_then(<[u8]>::first_chunk::<2>)
+        .map(|len| usize::from(u16::from_be_bytes(*len)))
+        .and_then(|len| field.get(SVC_TEXT_LEN_AT + 2..)?.get(..len))
+        .map(|text| String::from_utf8_lossy(text).into_owned())
+        .unwrap_or_default();
+    Some(Error::Server {
+        sqlcode: i32::from(code),
+        isamcode: 0,
+        sqlstate: String::new(),
+        message: reason,
+    })
 }
 
 /// Advances `pos` by `n` if the body holds that many more bytes.
@@ -542,7 +583,7 @@ mod tests {
     fn body_with_overrun_then_svc_error(svc_error: i16) -> Vec<u8> {
         let mut b = vec![0, 100, 0, 101, 0, 0, 0, 0x3d];
         b.extend_from_slice(&[0xff, 0xf0]); // float-type length far beyond the body
-        b.extend_from_slice(&[0, 102, 0, 0, 0, 0]);
+        b.extend_from_slice(&[0, 102, 0, 0, 0, 0, 0, 0]);
         b.extend_from_slice(&svc_error.to_be_bytes());
         b.extend_from_slice(&[0, 127]);
         b
@@ -558,7 +599,7 @@ mod tests {
     fn svc_error_after_an_overrunning_length_is_a_rejection() {
         let err = parse_conacc_body(&body_with_overrun_then_svc_error(-951)).unwrap_err();
         assert!(
-            matches!(&err, Error::Authentication(m) if m.contains("-951")),
+            matches!(&err, Error::Server { sqlcode: -951, .. }),
             "got {err:?}"
         );
         assert!(parse_conacc_body(&body_with_overrun_then_svc_error(0)).is_ok());
@@ -575,8 +616,64 @@ mod tests {
             .expect("Cap_1 in captured body")
             + 4;
         // Cap_2..flags hold bytes that look like tag 102 with a non-zero svcError.
-        body[cap_2..cap_2 + 8].copy_from_slice(&[0, 102, 0, 0, 0, 0, 0xff, 0xff]);
+        body[cap_2..cap_2 + 10].copy_from_slice(&[0, 102, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
         assert!(parse_conacc_body(&body).is_ok());
+    }
+
+    /// Tag 102 onwards of CONREJ bodies captured from Informix 14.10 (A: wrong
+    /// `INFORMIXSERVER`, B: unknown user, D: administrative mode), up to the next tag 107.
+    const CONREJ_WRONG_SERVER: &str = "0066000000000000fd0700000004000100000006\
+                                       6f6c5f696570006b";
+    const CONREJ_UNKNOWN_USER: &str = "0066000000000000fc4900000000000100000031\
+                                       636174756e6f4066772d736966692e7261732e736966695b73762d\
+                                       766d2d756e6f6462736572762e7261732e736966695d006b";
+    const CONREJ_ADMIN_MODE: &str = "0066000000000000967e0000000000010000000000006b";
+
+    /// Wraps a captured tag 102 field in a body whose header overruns, as a real CONREJ
+    /// body does once its fields run out.
+    fn conrej_body(tag_102: &str) -> Vec<u8> {
+        let mut b = vec![0, 100, 0, 101, 0, 0, 0, 0x3d, 0xff, 0xf0];
+        b.extend(hex(tag_102));
+        b.extend_from_slice(&[0, 127]);
+        b
+    }
+
+    fn rejection(tag_102: &str) -> (i32, String) {
+        match parse_conacc_body(&conrej_body(tag_102)) {
+            Err(Error::Server {
+                sqlcode, message, ..
+            }) => (sqlcode, message),
+            other => panic!("expected a server error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn captured_rejections_report_the_servers_reason() {
+        assert_eq!(rejection(CONREJ_WRONG_SERVER), (-761, "ol_iep".into()));
+        let user = "catuno@fw-sifi.ras.sifi[sv-vm-unodbserv.ras.sifi]";
+        assert_eq!(rejection(CONREJ_UNKNOWN_USER), (-951, user.into()));
+        assert_eq!(rejection(CONREJ_ADMIN_MODE), (-27010, String::new()));
+    }
+
+    #[test]
+    fn a_rejection_reads_as_the_catalog_text_with_the_reason() {
+        let err = parse_conacc_body(&conrej_body(CONREJ_UNKNOWN_USER)).unwrap_err();
+        let shown = err.to_string();
+        assert!(shown.contains("-951"), "{shown}");
+        assert!(shown.contains("catuno@fw-sifi.ras.sifi"), "{shown}");
+    }
+
+    #[test]
+    fn a_reason_text_cut_short_still_reports_the_code() {
+        let mut body = hex(CONREJ_WRONG_SERVER);
+        body.truncate(22); // the length says 6 bytes of text, only 2 remain
+        let mut wrapped = vec![0, 100, 0, 101, 0, 0, 0, 0x3d, 0xff, 0xf0];
+        wrapped.extend(body);
+        let err = parse_conacc_body(&wrapped).unwrap_err();
+        assert!(
+            matches!(&err, Error::Server { sqlcode: -761, message, .. } if message.is_empty()),
+            "got {err:?}"
+        );
     }
     use super::*;
 

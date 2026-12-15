@@ -80,7 +80,7 @@ pub fn sl_packet(sl_type: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// The captured CONACC body with `svc_error` in its tag 102 (body offset 136, svcError at
-/// tag + 6), which is what a CONREJ carries.
+/// tag + 8), which is what a CONREJ carries.
 pub fn conrej_body(svc_error: i16) -> Vec<u8> {
     const TAG_102: usize = 136;
     let mut body = hex(CAPTURED_CONACC);
@@ -89,7 +89,7 @@ pub fn conrej_body(svc_error: i16) -> Vec<u8> {
         &[0, 102],
         "tag 102 in the capture"
     );
-    body[TAG_102 + 6..TAG_102 + 8].copy_from_slice(&svc_error.to_be_bytes());
+    body[TAG_102 + 8..TAG_102 + 10].copy_from_slice(&svc_error.to_be_bytes());
     body
 }
 

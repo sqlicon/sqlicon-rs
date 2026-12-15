@@ -560,9 +560,6 @@ impl Connection {
         }
         let io_timeout = resolve_io_timeout(params.io_timeout)?;
 
-        // Set when the server answered with a CONREJ carrying svcError 0, which libsqli (and
-        // this port) treat as a soft accept. If the server then hangs up, the error says so.
-        let mut soft_conrej = false;
         let (mut stream, mut caps) = if is_unix_socket {
             #[cfg(unix)]
             {
@@ -631,11 +628,14 @@ impl Connection {
 
             let caps = match header.sl_type {
                 SL_TYPE_CONACC => parse_conacc_body(&body)?,
+                // A rejection is final. libsqli read svcError two bytes early, found 0 and
+                // went on as if accepted, only for the server to hang up. Its reason is an
+                // Error::Server from the parser; a CONREJ without one still ends here.
                 SL_TYPE_CONREJ => {
-                    let caps = parse_conacc_body(&body)?;
-                    warn!("server returned CONREJ with svcError=0, continuing");
-                    soft_conrej = true;
-                    caps
+                    parse_conacc_body(&body)?;
+                    return Err(Error::Authentication(
+                        "connection rejected (CONREJ) without a reason code".into(),
+                    ));
                 }
                 SL_TYPE_REDIRECT => return Err(Error::Protocol("Server returned redirect".into())),
                 other => return Err(Error::Protocol(format!("Unexpected SL type: {other}"))),
@@ -649,14 +649,7 @@ impl Connection {
         stream.write_all(&proto_pkt).await?;
         stream.flush().await?;
 
-        let after_conrej = |e: Error| match e {
-            Error::Io(io) if soft_conrej => Error::Io(std::io::Error::new(
-                io.kind(),
-                format!("server sent CONREJ (svcError=0), then: {io}"),
-            )),
-            other => other,
-        };
-        let proto_op = stream.read_u16().await.map_err(after_conrej)?;
+        let proto_op = stream.read_u16().await?;
         if proto_op != Opcode::Protocols as u16 {
             return Err(Error::Protocol(format!(
                 "SQ_PROTOCOLS expected opcode {}, got {}",
