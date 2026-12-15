@@ -88,6 +88,11 @@ fn merge_protocol_capabilities(
 /// # Errors
 /// Returns [`Error::Authentication`] on `SQ_EXIT`, [`Error::Protocol`] on an unexpected
 /// opcode, and any I/O error from the exchange.
+/// PAM message styles that ask for input (`PAM_PROMPT_ECHO_OFF`, `PAM_PROMPT_ECHO_ON`);
+/// `_sqpamverify` answers only these. Errors (3) and text (4) get no reply.
+const PAM_PROMPT_ECHO_OFF: u16 = 1;
+const PAM_PROMPT_ECHO_ON: u16 = 2;
+
 async fn pam_handshake(stream: &mut SqliStream, password: &str) -> Result<()> {
     debug!("Starting PAM challenge-response authentication");
     // Send SQ_ACK + SQ_EOT
@@ -110,40 +115,45 @@ async fn pam_handshake(stream: &mut SqliStream, password: &str) -> Result<()> {
         } else if op == Opcode::Exit as u16 {
             return Err(Error::Authentication("Server rejected credentials (SQ_EXIT)".into()));
         } else if op == Opcode::Challenge as u16 {
-            let mut ch_hdr = [0u8; 6];
-            stream.read_exact(&mut ch_hdr).await?;
-            let style = u16::from_be_bytes([ch_hdr[0], ch_hdr[1]]);
-            let chal_len = u16::from_be_bytes([ch_hdr[4], ch_hdr[5]]) as usize;
-            let to_drain = chal_len + usize::from(!chal_len.is_multiple_of(2));
-            stream.drain(to_drain).await?;
-
-            if style == 3 || style == 4 {
-                // Informational prompt: reply with ACK+EOT
-                let resp = [0x00, Opcode::Ack as u8, 0x00, Opcode::Eot as u8];
-                stream.write_all(&resp).await?;
-                stream.flush().await?;
-            } else {
-                // Password prompt: SQ_RESPONSE <len> <password> [pad] SQ_EOT, as the Informix
-                // client's _sqpamverify sends it: the length counts the password only (no
-                // NUL), padded to an even size.
-                let pass_bytes = password.as_bytes();
-                let pass_len = u16::try_from(pass_bytes.len()).map_err(|_| {
-                    Error::InvalidArgument("password exceeds the PAM response limit".into())
-                })?;
-                // Exact final size (opcode, length, password, pad, EOT) so the buffer
-                // never reallocates and leaves a stray copy of the password.
-                let mut resp = bytes::BytesMut::with_capacity(pass_bytes.len() + 7);
-                resp.extend_from_slice(&[0x00, Opcode::Response as u8]);
-                resp.extend_from_slice(&pass_len.to_be_bytes());
-                resp.extend_from_slice(pass_bytes);
-                if !pass_bytes.len().is_multiple_of(2) {
-                    resp.extend_from_slice(&[0x00]); // Pad
-                }
-                resp.extend_from_slice(&[0x00, Opcode::Eot as u8]);
-                let resp = SecretPacket::from(resp);
-                stream.write_all(resp.as_slice()).await?;
-                stream.flush().await?;
+            // SQ_CHALLENGE as the Informix client's _sqpamverify reads it: style, prompt
+            // length, the prompt padded to an even size, then the group's SQ_EOT.
+            let style = stream.read_u16().await?;
+            let prompt_len = usize::from(stream.read_u16().await?);
+            stream
+                .drain(prompt_len + usize::from(!prompt_len.is_multiple_of(2)))
+                .await?;
+            let eot = stream.read_u16().await?;
+            if eot != Opcode::Eot as u16 {
+                return Err(Error::Protocol(format!(
+                    "SQ_CHALLENGE not closed by SQ_EOT (got {eot})"
+                )));
             }
+
+            if !matches!(style, PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON) {
+                // Error or informational text: _sqpamverify shows it and waits for the next
+                // message without replying.
+                continue;
+            }
+            // Password prompt: SQ_RESPONSE <len> <password> [pad] SQ_EOT, as the Informix
+            // client's _sqpamverify sends it: the length counts the password only (no
+            // NUL), padded to an even size.
+            let pass_bytes = password.as_bytes();
+            let pass_len = u16::try_from(pass_bytes.len()).map_err(|_| {
+                Error::InvalidArgument("password exceeds the PAM response limit".into())
+            })?;
+            // Exact final size (opcode, length, password, pad, EOT) so the buffer
+            // never reallocates and leaves a stray copy of the password.
+            let mut resp = bytes::BytesMut::with_capacity(pass_bytes.len() + 7);
+            resp.extend_from_slice(&[0x00, Opcode::Response as u8]);
+            resp.extend_from_slice(&pass_len.to_be_bytes());
+            resp.extend_from_slice(pass_bytes);
+            if !pass_bytes.len().is_multiple_of(2) {
+                resp.extend_from_slice(&[0x00]); // Pad
+            }
+            resp.extend_from_slice(&[0x00, Opcode::Eot as u8]);
+            let resp = SecretPacket::from(resp);
+            stream.write_all(resp.as_slice()).await?;
+            stream.flush().await?;
         } else {
             return Err(Error::Protocol(format!("Unexpected opcode in PAM handshake: {op}")));
         }

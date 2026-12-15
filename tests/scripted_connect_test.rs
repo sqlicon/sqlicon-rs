@@ -147,8 +147,8 @@ async fn oversized_credentials_are_rejected_before_connecting() {
     assert!(!server.connects_within(Duration::from_millis(100)).await);
 }
 
-/// libsqli's PAM test: an informational challenge, then a password challenge answered with
-/// the whole password, then SQ_EXIT. The password response is checked byte for byte against
+/// libsqli's PAM test: an informational challenge (no reply), then a password challenge
+/// answered with the whole password, then SQ_EXIT. The password response is checked byte for byte against
 /// the Informix client's `_sqpamverify`: SQ_RESPONSE, the password length (no NUL counted
 /// or sent), the password, a pad byte for an odd length, SQ_EOT.
 #[tokio::test]
@@ -173,11 +173,15 @@ async fn pam_dialog_sends_the_whole_password_and_reports_exit() {
             peer.send(&pam.reply()).await;
             let ack = [op::ACK.to_be_bytes(), op::EOT.to_be_bytes()].concat();
             assert_eq!(peer.read_exact(4).await, ack, "PAM start");
-            // Informational challenge (style 3) with a one-byte prompt.
-            peer.send(&[0, 129, 0, 3, 0, 1, 0, 1, b'i', 0]).await;
-            assert_eq!(peer.read_exact(4).await, ack, "informational reply");
-            // Password challenge (style 1) without a prompt.
-            peer.send(&[0, 129, 0, 1, 0, 1, 0, 0]).await;
+            // SQ_CHALLENGE as _sqpamverify reads it: style, prompt length, prompt (padded
+            // to an even size), SQ_EOT. An informational message (style 4) gets no reply.
+            peer.send(&[0, 129, 0, 4, 0, 5, b'H', b'e', b'l', b'l', b'o', 0, 0, 12])
+                .await;
+            // Password prompt (style 1); its first bytes used to be misread as the length.
+            let mut challenge = vec![0, 129, 0, 1, 0, 10];
+            challenge.extend_from_slice(b"Password: ");
+            challenge.extend_from_slice(&[0, 12]);
+            peer.send(&challenge).await;
             let mut expected = op::RESPONSE.to_be_bytes().to_vec();
             expected.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
             expected.extend_from_slice(password.as_bytes());
