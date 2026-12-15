@@ -7,18 +7,16 @@ mod interrupt;
 mod render;
 mod runtime;
 
-use sqlicon_rs::{
-    ConnectParams, Connection, Profile, ProfileStore,
-};
-use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, IsTerminal, Read};
-use std::process;
 use crate::args::{apply_cli_env, build_connect_params, parse_cli_args, print_help};
 use crate::exec::{StatementBuffer, reconnect, run_item, run_script};
 use crate::interrupt::EXIT_INTERRUPTED;
 use crate::render::{OutputMode, render_result};
 use crate::runtime::ShellRuntime;
+use sqlicon_rs::{ConnectParams, Connection, Profile, ProfileStore};
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, IsTerminal, Read};
+use std::process;
 
 // Structured exit codes mirroring `libsqli/tools/sqlicon_cli.c`.
 pub(crate) const EXIT_SQL_ERROR: i32 = 1;
@@ -128,11 +126,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match store.get(name) {
             Some(p) => {
                 println!("name={}", p.name);
-                if let Some(ref v) = p.host { println!("host={v}"); }
-                if let Some(ref v) = p.port { println!("port={v}"); }
-                if let Some(ref v) = p.server { println!("server={v}"); }
-                if let Some(ref v) = p.database { println!("database={v}"); }
-                if let Some(ref v) = p.user { println!("user={v}"); }
+                if let Some(ref v) = p.host {
+                    println!("host={v}");
+                }
+                if let Some(ref v) = p.port {
+                    println!("port={v}");
+                }
+                if let Some(ref v) = p.server {
+                    println!("server={v}");
+                }
+                if let Some(ref v) = p.database {
+                    println!("database={v}");
+                }
+                if let Some(ref v) = p.user {
+                    println!("user={v}");
+                }
                 if let Some(ref v) = p.password {
                     if args.show_secret {
                         println!("password={v}");
@@ -140,11 +148,21 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         println!("password=***");
                     }
                 }
-                if let Some(ref v) = p.client_locale { println!("client_locale={v}"); }
-                if let Some(ref v) = p.db_locale { println!("db_locale={v}"); }
-                if let Some(v) = p.ssl_enable { println!("ssl_enable={v}"); }
-                if let Some(v) = p.ssl_verify_peer { println!("ssl_verify_peer={v}"); }
-                if let Some(ref v) = p.ssl_ca_file { println!("ssl_ca_file={v}"); }
+                if let Some(ref v) = p.client_locale {
+                    println!("client_locale={v}");
+                }
+                if let Some(ref v) = p.db_locale {
+                    println!("db_locale={v}");
+                }
+                if let Some(v) = p.ssl_enable {
+                    println!("ssl_enable={v}");
+                }
+                if let Some(v) = p.ssl_verify_peer {
+                    println!("ssl_verify_peer={v}");
+                }
+                if let Some(ref v) = p.ssl_ca_file {
+                    println!("ssl_ca_file={v}");
+                }
                 return Ok(());
             }
             None => {
@@ -220,17 +238,39 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             prof
         };
 
-        if let Some(ref v) = args.host { p.host = Some(v.clone()); }
-        if let Some(ref v) = args.port { p.port = Some(v.clone()); }
-        if let Some(ref v) = args.server { p.server = Some(v.clone()); }
-        if let Some(ref v) = args.database { p.database = Some(v.clone()); }
-        if let Some(ref v) = args.user { p.user = Some(v.clone()); }
-        if let Some(ref v) = args.password { p.password = Some(v.clone()); }
-        if let Some(ref v) = args.client_locale { p.client_locale = Some(v.clone()); }
-        if let Some(ref v) = args.db_locale { p.db_locale = Some(v.clone()); }
-        if let Some(v) = args.ssl_enable { p.ssl_enable = Some(v); }
-        if let Some(v) = args.ssl_verify_peer { p.ssl_verify_peer = Some(v); }
-        if let Some(ref v) = args.ssl_ca_file { p.ssl_ca_file = Some(v.clone()); }
+        if let Some(ref v) = args.host {
+            p.host = Some(v.clone());
+        }
+        if let Some(ref v) = args.port {
+            p.port = Some(v.clone());
+        }
+        if let Some(ref v) = args.server {
+            p.server = Some(v.clone());
+        }
+        if let Some(ref v) = args.database {
+            p.database = Some(v.clone());
+        }
+        if let Some(ref v) = args.user {
+            p.user = Some(v.clone());
+        }
+        if let Some(ref v) = args.password {
+            p.password = Some(v.clone());
+        }
+        if let Some(ref v) = args.client_locale {
+            p.client_locale = Some(v.clone());
+        }
+        if let Some(ref v) = args.db_locale {
+            p.db_locale = Some(v.clone());
+        }
+        if let Some(v) = args.ssl_enable {
+            p.ssl_enable = Some(v);
+        }
+        if let Some(v) = args.ssl_verify_peer {
+            p.ssl_verify_peer = Some(v);
+        }
+        if let Some(ref v) = args.ssl_ca_file {
+            p.ssl_ca_file = Some(v.clone());
+        }
 
         store.profiles.insert(name.clone(), p);
         store.save()?;
@@ -246,17 +286,39 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 process::exit(EXIT_PROFILE_NOT_FOUND);
             }
         };
-        if let Some(ref v) = args.host { p.host = Some(v.clone()); }
-        if let Some(ref v) = args.port { p.port = Some(v.clone()); }
-        if let Some(ref v) = args.server { p.server = Some(v.clone()); }
-        if let Some(ref v) = args.database { p.database = Some(v.clone()); }
-        if let Some(ref v) = args.user { p.user = Some(v.clone()); }
-        if let Some(ref v) = args.password { p.password = Some(v.clone()); }
-        if let Some(ref v) = args.client_locale { p.client_locale = Some(v.clone()); }
-        if let Some(ref v) = args.db_locale { p.db_locale = Some(v.clone()); }
-        if let Some(v) = args.ssl_enable { p.ssl_enable = Some(v); }
-        if let Some(v) = args.ssl_verify_peer { p.ssl_verify_peer = Some(v); }
-        if let Some(ref v) = args.ssl_ca_file { p.ssl_ca_file = Some(v.clone()); }
+        if let Some(ref v) = args.host {
+            p.host = Some(v.clone());
+        }
+        if let Some(ref v) = args.port {
+            p.port = Some(v.clone());
+        }
+        if let Some(ref v) = args.server {
+            p.server = Some(v.clone());
+        }
+        if let Some(ref v) = args.database {
+            p.database = Some(v.clone());
+        }
+        if let Some(ref v) = args.user {
+            p.user = Some(v.clone());
+        }
+        if let Some(ref v) = args.password {
+            p.password = Some(v.clone());
+        }
+        if let Some(ref v) = args.client_locale {
+            p.client_locale = Some(v.clone());
+        }
+        if let Some(ref v) = args.db_locale {
+            p.db_locale = Some(v.clone());
+        }
+        if let Some(v) = args.ssl_enable {
+            p.ssl_enable = Some(v);
+        }
+        if let Some(v) = args.ssl_verify_peer {
+            p.ssl_verify_peer = Some(v);
+        }
+        if let Some(ref v) = args.ssl_ca_file {
+            p.ssl_ca_file = Some(v.clone());
+        }
 
         store.save()?;
         println!("Profile '{name}' updated.");

@@ -1,14 +1,12 @@
 //! Statement execution and the script runner shared by the REPL, `-c`, `-f` and stdin.
 
-use sqlicon_rs::statement::{is_blank_sql, split_complete_statements};
-use sqlicon_rs::{
-    CancelOperation, CancelOutcome, Connection,
-};
-use std::io;
-use std::time::Instant;
 use crate::dotcmd::handle_dot_command;
 use crate::render::render_stream;
 use crate::runtime::ShellRuntime;
+use sqlicon_rs::statement::{is_blank_sql, split_complete_statements};
+use sqlicon_rs::{CancelOperation, CancelOutcome, Connection};
+use std::io;
+use std::time::Instant;
 
 /// Runs one SQL statement. It is prepared first and routed by what the server reports,
 /// like libsqli's `sqli_execute`: a statement with result rows (SELECT, or EXECUTE
@@ -200,7 +198,11 @@ pub(crate) struct ScriptOutcome {
 }
 
 /// Runs one dot command or SQL statement and prints its error, if any.
-pub(crate) async fn run_item(conn: &mut Connection, rt: &mut ShellRuntime, item: ScriptItem) -> ScriptOutcome {
+pub(crate) async fn run_item(
+    conn: &mut Connection,
+    rt: &mut ShellRuntime,
+    item: ScriptItem,
+) -> ScriptOutcome {
     rt.interrupts.begin();
     let mut outcome = run_item_inner(conn, rt, item).await;
     rt.interrupts.end();
@@ -256,7 +258,11 @@ pub(crate) async fn run_item_inner(
 /// `execute_stream`), including unterminated SQL at the end. Stops at `.quit`, and at the
 /// first failure while bail is on (a `.bail` in the script takes effect from there), and
 /// at Ctrl+C whatever bail says.
-pub(crate) async fn run_script(conn: &mut Connection, rt: &mut ShellRuntime, script: &str) -> ScriptOutcome {
+pub(crate) async fn run_script(
+    conn: &mut Connection,
+    rt: &mut ShellRuntime,
+    script: &str,
+) -> ScriptOutcome {
     let mut buffer = StatementBuffer::default();
     let mut total = ScriptOutcome::default();
     let lines = script.lines().map(Some).chain(std::iter::once(None));
@@ -302,7 +308,6 @@ pub(crate) async fn reconnect(rt: &ShellRuntime) -> Result<Connection, String> {
 mod tests {
     use super::*;
 
-
     fn feed(lines: &[&str]) -> (Vec<ScriptItem>, Option<String>) {
         let mut buffer = StatementBuffer::default();
         let mut items: Vec<ScriptItem> = lines.iter().flat_map(|l| buffer.push_line(l)).collect();
@@ -311,16 +316,13 @@ mod tests {
         (items, rest)
     }
 
-
     fn sql(s: &str) -> ScriptItem {
         ScriptItem::Sql(s.to_string())
     }
 
-
     fn dot(s: &str) -> ScriptItem {
         ScriptItem::Dot(s.to_string())
     }
-
 
     #[test]
     fn dot_commands_run_in_order_between_statements() {
@@ -336,13 +338,11 @@ mod tests {
         );
     }
 
-
     #[test]
     fn a_dot_line_inside_pending_sql_is_sql() {
         let (items, _) = feed(&["SELECT 'a", ".x';"]);
         assert_eq!(items, [sql("SELECT 'a\n.x'")]);
     }
-
 
     #[test]
     fn statements_end_at_the_lexer_terminator() {
@@ -367,7 +367,6 @@ mod tests {
         );
         assert_eq!(rest.as_deref(), Some("SELECT 3"));
     }
-
 
     #[test]
     fn comments_alone_are_not_pending_sql() {

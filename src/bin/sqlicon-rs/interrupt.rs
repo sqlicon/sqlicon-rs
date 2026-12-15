@@ -105,7 +105,6 @@ impl Interrupts {
 mod tests {
     use super::*;
 
-
     #[test]
     fn interrupts_track_presses_per_item() {
         let interrupts = Interrupts::default();
@@ -125,7 +124,6 @@ mod tests {
         );
         assert_eq!(interrupts.signal(), InterruptKind::Idle);
     }
-
 
     #[tokio::test]
     async fn interrupt_wait_resolves_on_a_pending_press() {

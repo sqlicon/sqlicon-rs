@@ -1,11 +1,8 @@
 //! Result rendering in the table, CSV, JSON, Markdown and line output modes.
 
-use sqlicon_rs::{
-    ColumnInfo, ColumnType,
-    QueryResult, Row,
-};
-use std::io::{self, Write};
 use crate::runtime::ShellRuntime;
+use sqlicon_rs::{ColumnInfo, ColumnType, QueryResult, Row};
+use std::io::{self, Write};
 
 pub(crate) fn parse_output_mode(s: &str) -> Result<OutputMode, String> {
     match s.to_ascii_lowercase().as_str() {
@@ -43,7 +40,11 @@ impl OutputMode {
 
 /// Formats a single cell for CLI output, rendering `<BLOB>` / `<CLOB>` / `<BYTE>` placeholders
 /// for binary/smart-LOB columns and rejecting embedded NUL bytes (mirroring `libsqli/tools/sqlicon_output.c`).
-pub(crate) fn format_cli_cell(row: &Row, col_idx: usize, null_value: &str) -> Result<String, io::Error> {
+pub(crate) fn format_cli_cell(
+    row: &Row,
+    col_idx: usize,
+    null_value: &str,
+) -> Result<String, io::Error> {
     let Some(col) = row.column(col_idx) else {
         return Ok(null_value.to_string());
     };
@@ -56,7 +57,10 @@ pub(crate) fn format_cli_cell(row: &Row, col_idx: usize, null_value: &str) -> Re
         ColumnType::Byte => Ok("<BYTE>".to_string()),
         _ => {
             let val = row.get_display_value(col_idx).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("value decode failed: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("value decode failed: {e}"),
+                )
             })?;
             if val.as_bytes().contains(&0) {
                 return Err(io::Error::new(
@@ -250,7 +254,11 @@ impl<'a> RowRenderer<'a> {
 }
 
 /// Renders a fetched result (dot commands) and returns its row count.
-pub(crate) fn render_result(out: &mut dyn Write, rt: &ShellRuntime, result: &QueryResult) -> io::Result<u64> {
+pub(crate) fn render_result(
+    out: &mut dyn Write,
+    rt: &ShellRuntime,
+    result: &QueryResult,
+) -> io::Result<u64> {
     let mut renderer = RowRenderer::new(rt, &result.columns);
     renderer.begin(out)?;
     for row in &result.rows {

@@ -1,10 +1,8 @@
 //! Command-line options, environment variables and the resulting connection parameters.
 
-use sqlicon_rs::{
-    ConnectParams, ProfileStore, SslMode,
-};
-use std::env;
 use crate::render::{OutputMode, parse_output_mode};
+use sqlicon_rs::{ConnectParams, ProfileStore, SslMode};
+use std::env;
 
 pub(crate) fn print_help() {
     println!(
@@ -152,7 +150,9 @@ pub(crate) fn parse_cli_args() -> Result<CliArgs, String> {
 /// the next argument unless that starts with `-` (use `--opt=-value`; `--finderr -201`
 /// is allowed); values may not be empty except `--password`; flags take no `=value`.
 /// Then checks the option combinations libsqli rejects.
-pub(crate) fn parse_cli_args_from<I: IntoIterator<Item = String>>(argv: I) -> Result<CliArgs, String> {
+pub(crate) fn parse_cli_args_from<I: IntoIterator<Item = String>>(
+    argv: I,
+) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
     let mut seen: Vec<&'static str> = Vec::new();
     let mut count = 0usize;
@@ -215,7 +215,11 @@ pub(crate) fn parse_cli_args_from<I: IntoIterator<Item = String>>(argv: I) -> Re
 }
 
 /// Stores one parsed option in `args`.
-pub(crate) fn apply_cli_option(args: &mut CliArgs, name: &str, value: Option<String>) -> Result<(), String> {
+pub(crate) fn apply_cli_option(
+    args: &mut CliArgs,
+    name: &str,
+    value: Option<String>,
+) -> Result<(), String> {
     let value = || value.clone().unwrap_or_default();
     match name {
         "--help" => args.help = true,
@@ -413,7 +417,10 @@ pub(crate) fn apply_cli_env(args: &mut CliArgs) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn build_connect_params(args: &CliArgs, store: &ProfileStore) -> Result<ConnectParams, String> {
+pub(crate) fn build_connect_params(
+    args: &CliArgs,
+    store: &ProfileStore,
+) -> Result<ConnectParams, String> {
     if let Some(ref uri) = args.connect_uri {
         return ConnectParams::from_uri(uri).map_err(|e| e.to_string());
     }
@@ -533,11 +540,9 @@ pub(crate) fn build_connect_params(args: &CliArgs, store: &ProfileStore) -> Resu
 mod tests {
     use super::*;
 
-
     fn parse(args: &[&str]) -> Result<CliArgs, String> {
         parse_cli_args_from(args.iter().map(|a| a.to_string()))
     }
-
 
     #[test]
     fn options_parse_like_libsqli() {
@@ -558,7 +563,6 @@ mod tests {
         assert_eq!(parse(&["--finderr", "-201"]).unwrap().finderr, Some(-201));
         assert!(parse(&["--help"]).unwrap().help);
     }
-
 
     #[test]
     fn invalid_option_lines_are_rejected() {
@@ -592,10 +596,16 @@ mod tests {
         }
     }
 
-
     #[test]
     fn service_validation_matches_libsqli() {
-        for ok in ["1", "9089", "65535", "sqlexec", "ol_iep-tcp", "/tmp/ifx.sock"] {
+        for ok in [
+            "1",
+            "9089",
+            "65535",
+            "sqlexec",
+            "ol_iep-tcp",
+            "/tmp/ifx.sock",
+        ] {
             assert!(validate_service(ok).is_ok(), "{ok}");
         }
         for bad in ["", "0", "65536", "90a", "-x", "/", "a b"] {

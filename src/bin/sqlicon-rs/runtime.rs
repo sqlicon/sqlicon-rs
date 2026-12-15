@@ -1,10 +1,10 @@
 //! Shell state shared by the REPL, scripts and dot commands.
 
+use crate::interrupt::Interrupts;
+use crate::render::OutputMode;
 use sqlicon_rs::ConnectParams;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use crate::interrupt::Interrupts;
-use crate::render::OutputMode;
 
 pub(crate) struct ShellRuntime {
     pub(crate) mode: OutputMode,
