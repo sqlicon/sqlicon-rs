@@ -89,7 +89,7 @@ impl<'a> ScrollCursor<'a> {
         if self.position <= 0 || self.rows_start <= 0 {
             return None;
         }
-        let idx = (self.position - self.rows_start) as usize;
+        let idx = usize::try_from(self.position - self.rows_start).ok()?;
         self.rows.get(idx).cloned()
     }
 
@@ -130,7 +130,9 @@ impl<'a> ScrollCursor<'a> {
         } else {
             self.discover_total_by_search().await?
         };
-        let batch_len = turn.rows.len() as i64;
+        let batch_len = i64::try_from(turn.rows.len()).map_err(|_| {
+            crate::error::Error::Protocol("SQ_SFETCH returned more rows than fit an i64".into())
+        })?;
         self.rows_start = (total - batch_len + 1).max(1);
         self.position = total;
         self.at_after_last = false;
@@ -147,7 +149,7 @@ impl<'a> ScrollCursor<'a> {
         loop {
             if self.probe_absolute(hi).await? {
                 lo = hi;
-                if hi > i32::MAX as i64 / 2 {
+                if hi > i64::from(i32::MAX) / 2 {
                     hi = hi.saturating_add(1);
                     break;
                 }
@@ -196,9 +198,12 @@ impl<'a> ScrollCursor<'a> {
         let Ok(wire_row) = i32::try_from(row_1based) else {
             return Ok(self.move_after_last());
         };
+        let buffered_end = i64::try_from(self.rows.len())
+            .ok()
+            .and_then(|len| self.rows_start.checked_add(len));
         if self.rows_start > 0
             && row_1based >= self.rows_start
-            && row_1based < self.rows_start + self.rows.len() as i64
+            && buffered_end.is_some_and(|end| row_1based < end)
         {
             self.position = row_1based;
             self.at_after_last = false;

@@ -8,6 +8,11 @@ use crate::types::datetime::{datetime_decode_wire, DateTime, TemporalField, Temp
 use crate::types::decimal::{decimal_decode_wire, decimal_wire_size, Decimal};
 use crate::types::temporal_wire_size;
 
+/// The first `N` bytes of `bytes`, if it has that many.
+fn be_array<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    bytes.get(..N)?.try_into().ok()
+}
+
 /// A single row in a query result set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -212,7 +217,10 @@ impl Row {
     /// Locates the raw slice of a column in the row's tuple buffer.
     pub fn get_raw_column(&self, index: usize) -> Result<Option<&[u8]>> {
         let col = self.columns.get(index).ok_or_else(|| {
-            Error::OutOfRange(format!("Column index {index} out of range (count: {})", self.columns.len()))
+            Error::OutOfRange(format!(
+                "Column index {index} out of range (count: {})",
+                self.columns.len()
+            ))
         })?;
 
         if let Some((first_bad, reason)) = &self.layout_error
@@ -228,14 +236,24 @@ impl Row {
             )));
         }
 
-        let base = self.col_offsets.get(index).copied().unwrap_or(col.col_start_pos as usize);
+        let base = self
+            .col_offsets
+            .get(index)
+            .copied()
+            .unwrap_or(col.col_start_pos as usize);
         let buf = &self.tuple_data;
-        if base >= buf.len() {
-            return Err(Error::Protocol(format!(
-                "Column '{}' start pos {} exceeds tuple length {}",
-                col.name, base, buf.len()
-            )));
-        }
+        // The column's bytes up to the end of the tuple; empty only when `base` is past it.
+        let rest = match buf.get(base..) {
+            Some(rest) if !rest.is_empty() => rest,
+            _ => {
+                return Err(Error::Protocol(format!(
+                    "Column '{}' start pos {} exceeds tuple length {}",
+                    col.name,
+                    base,
+                    buf.len()
+                )));
+            }
+        };
 
         match col.col_type {
             ColumnType::Bool | ColumnType::DBoolean | ColumnType::Blob | ColumnType::Clob => {
@@ -245,24 +263,25 @@ impl Row {
                 // payload length is zero, regardless of the marker byte
                 // (sqli_type_all_zero_is_null_sentinel / the unconditional
                 // BOOL is_null=1 rule in sqli_result_prepare_row_cache).
-                if base + 5 <= buf.len() {
-                    let null_marker = buf[base];
-                    let len = u32::from_be_bytes([buf[base + 1], buf[base + 2], buf[base + 3], buf[base + 4]]) as usize;
+                if let [null_marker, l0, l1, l2, l3, payload @ ..] = rest {
+                    let len = u32::from_be_bytes([*l0, *l1, *l2, *l3]) as usize;
                     if len == 0 {
                         return Ok(None);
                     }
-                    if null_marker == 0 && base + 5 + len <= buf.len() {
-                        return Ok(Some(&buf[base + 5..base + 5 + len]));
+                    if *null_marker == 0
+                        && let Some(value) = payload.get(..len)
+                    {
+                        return Ok(Some(value));
                     }
                 }
                 // Fallback to 2-byte prefix [len: u16 BE]
-                if base + 2 <= buf.len() {
-                    let len = u16::from_be_bytes([buf[base], buf[base + 1]]) as usize;
+                if let [l0, l1, payload @ ..] = rest {
+                    let len = usize::from(u16::from_be_bytes([*l0, *l1]));
                     if len == 0 {
                         return Ok(None);
                     }
-                    if base + 2 + len <= buf.len() {
-                        return Ok(Some(&buf[base + 2..base + 2 + len]));
+                    if let Some(value) = payload.get(..len) {
+                        return Ok(Some(value));
                     }
                 }
                 Err(Error::Protocol("Invalid variable column framing".into()))
@@ -278,202 +297,154 @@ impl Row {
                 // zero marker is a present-but-empty string, not NULL
                 // (sqli_is_stringy_type(LVARCHAR) excludes it from the
                 // unconditional all-zero-is-null rule applied to BLOB/CLOB).
-                if base + 5 <= buf.len() {
-                    let null_marker = buf[base];
-                    let len = u32::from_be_bytes([buf[base + 1], buf[base + 2], buf[base + 3], buf[base + 4]]) as usize;
-                    if null_marker != 0 && len == 0 {
+                if let [null_marker, l0, l1, l2, l3, payload @ ..] = rest {
+                    let len = u32::from_be_bytes([*l0, *l1, *l2, *l3]) as usize;
+                    if *null_marker != 0 && len == 0 {
                         return Ok(None);
                     }
-                    if null_marker == 0 && base + 5 + len <= buf.len() {
-                        return Ok(Some(&buf[base + 5..base + 5 + len]));
+                    if *null_marker == 0
+                        && let Some(value) = payload.get(..len)
+                    {
+                        return Ok(Some(value));
                     }
                 }
                 // Fallback to 2-byte prefix [len: u16 BE]
-                if base + 2 <= buf.len() {
-                    let len = u16::from_be_bytes([buf[base], buf[base + 1]]) as usize;
-                    if base + 2 + len <= buf.len() {
-                        return Ok(Some(&buf[base + 2..base + 2 + len]));
+                if let [l0, l1, payload @ ..] = rest {
+                    let len = usize::from(u16::from_be_bytes([*l0, *l1]));
+                    if let Some(value) = payload.get(..len) {
+                        return Ok(Some(value));
                     }
                 }
                 Err(Error::Protocol("Invalid variable column framing".into()))
             }
             ColumnType::VarChar | ColumnType::NVarChar => {
                 // 1-byte length prefix
-                let len = buf[base] as usize;
-                if base + 1 + len <= buf.len() {
-                    let payload = &buf[base + 1..base + 1 + len];
+                let [len, payload @ ..] = rest else {
+                    return Err(Error::Protocol(
+                        "VarChar length exceeds tuple bounds".into(),
+                    ));
+                };
+                match payload.get(..usize::from(*len)) {
                     // Informix VARCHAR NULL sentinel: [len=1][payload=0x00]
-                    if len == 1 && payload[0] == 0x00 {
-                        Ok(None)
-                    } else {
-                        Ok(Some(payload))
-                    }
-                } else {
-                    Err(Error::Protocol("VarChar length exceeds tuple bounds".into()))
+                    Some([0x00]) => Ok(None),
+                    Some(payload) => Ok(Some(payload)),
+                    None => Err(Error::Protocol(
+                        "VarChar length exceeds tuple bounds".into(),
+                    )),
                 }
             }
             ColumnType::Decimal | ColumnType::Money => {
                 let width = decimal_wire_size(Self::decimal_qualifier(col)?)?;
-                if base + width <= buf.len() {
-                    let slice = &buf[base..base + width];
-                    if slice.iter().all(|&b| b == 0) {
-                        Ok(None)
-                    } else {
-                        Ok(Some(slice))
-                    }
-                } else {
-                    Err(Error::Protocol("Decimal column exceeds tuple bounds".into()))
+                match rest.get(..width) {
+                    Some(slice) if slice.iter().all(|&b| b == 0) => Ok(None),
+                    Some(slice) => Ok(Some(slice)),
+                    None => Err(Error::Protocol(
+                        "Decimal column exceeds tuple bounds".into(),
+                    )),
                 }
             }
             ColumnType::DateTime => {
                 let width = temporal_wire_size(Self::decimal_qualifier(col)?, false)?;
-                if base + width <= buf.len() {
-                    let slice = &buf[base..base + width];
-                    if slice.iter().all(|&b| b == 0) {
-                        Ok(None)
-                    } else {
-                        Ok(Some(slice))
-                    }
-                } else {
-                    Err(Error::Protocol("DateTime column exceeds tuple bounds".into()))
+                match rest.get(..width) {
+                    Some(slice) if slice.iter().all(|&b| b == 0) => Ok(None),
+                    Some(slice) => Ok(Some(slice)),
+                    None => Err(Error::Protocol(
+                        "DateTime column exceeds tuple bounds".into(),
+                    )),
                 }
             }
             ColumnType::Interval => {
                 let width = temporal_wire_size(Self::decimal_qualifier(col)?, true)?;
-                if base + width <= buf.len() {
-                    let slice = &buf[base..base + width];
-                    if slice.iter().all(|&b| b == 0) {
-                        Ok(None)
-                    } else {
-                        Ok(Some(slice))
-                    }
-                } else {
-                    Err(Error::Protocol("Interval column exceeds tuple bounds".into()))
+                match rest.get(..width) {
+                    Some(slice) if slice.iter().all(|&b| b == 0) => Ok(None),
+                    Some(slice) => Ok(Some(slice)),
+                    None => Err(Error::Protocol(
+                        "Interval column exceeds tuple bounds".into(),
+                    )),
                 }
             }
             ColumnType::Char | ColumnType::NChar => {
                 let width = col.encoded_length as usize;
-                if base + width <= buf.len() {
-                    let slice = &buf[base..base + width];
+                match rest.get(..width) {
                     // Informix CHAR NULL sentinel: first byte 0x00 and remaining bytes space padding
-                    if width > 0 && slice[0] == 0x00 && slice[1..].iter().all(|&b| b == b' ') {
-                        Ok(None)
-                    } else {
-                        Ok(Some(slice))
-                    }
-                } else {
-                    Err(Error::Protocol("Char column exceeds tuple bounds".into()))
+                    Some([0x00, padding @ ..]) if padding.iter().all(|&b| b == b' ') => Ok(None),
+                    Some(slice) => Ok(Some(slice)),
+                    None => Err(Error::Protocol("Char column exceeds tuple bounds".into())),
                 }
             }
-            ColumnType::SmallInt => {
-                if base + 2 <= buf.len() {
-                    let val = i16::from_be_bytes([buf[base], buf[base + 1]]);
-                    if val == i16::MIN {
-                        Ok(None)
-                    } else {
-                        Ok(Some(&buf[base..base + 2]))
-                    }
-                } else {
-                    Err(Error::Protocol("SmallInt column exceeds tuple bounds".into()))
+            ColumnType::SmallInt => match be_array::<2>(rest) {
+                Some(bytes) if i16::from_be_bytes(bytes) == i16::MIN => Ok(None),
+                Some(_) => Ok(rest.get(..2)),
+                None => Err(Error::Protocol(
+                    "SmallInt column exceeds tuple bounds".into(),
+                )),
+            },
+            ColumnType::Int | ColumnType::Serial => match be_array::<4>(rest) {
+                Some(bytes) if i32::from_be_bytes(bytes) == i32::MIN => Ok(None),
+                Some(_) => Ok(rest.get(..4)),
+                None => Err(Error::Protocol("Int column exceeds tuple bounds".into())),
+            },
+            ColumnType::Date => match be_array::<4>(rest) {
+                Some(bytes)
+                    if u32::from_be_bytes(bytes) == crate::types::date::DATE_NULL_ENCODED =>
+                {
+                    Ok(None)
                 }
-            }
-            ColumnType::Int | ColumnType::Serial => {
-                if base + 4 <= buf.len() {
-                    let val = i32::from_be_bytes([buf[base], buf[base + 1], buf[base + 2], buf[base + 3]]);
-                    if val == i32::MIN {
-                        Ok(None)
-                    } else {
-                        Ok(Some(&buf[base..base + 4]))
-                    }
-                } else {
-                    Err(Error::Protocol("Int column exceeds tuple bounds".into()))
-                }
-            }
-            ColumnType::Date => {
-                if base + 4 <= buf.len() {
-                    let val = u32::from_be_bytes([buf[base], buf[base + 1], buf[base + 2], buf[base + 3]]);
-                    if val == crate::types::date::DATE_NULL_ENCODED {
-                        Ok(None)
-                    } else {
-                        Ok(Some(&buf[base..base + 4]))
-                    }
-                } else {
-                    Err(Error::Protocol("Date column exceeds tuple bounds".into()))
-                }
-            }
-            ColumnType::BigInt | ColumnType::BigSerial => {
-                if base + 8 <= buf.len() {
-                    let val = i64::from_be_bytes([
-                        buf[base], buf[base + 1], buf[base + 2], buf[base + 3],
-                        buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7],
-                    ]);
-                    if val == i64::MIN {
-                        Ok(None)
-                    } else {
-                        Ok(Some(&buf[base..base + 8]))
-                    }
-                } else {
-                    Err(Error::Protocol("BigInt column exceeds tuple bounds".into()))
-                }
-            }
-            ColumnType::Int8 | ColumnType::Serial8 => {
-                if base + 10 <= buf.len() {
-                    // INT8 NULL sentinel: first 2 bytes are 0
-                    if buf[base] == 0 && buf[base + 1] == 0 {
-                        Ok(None)
-                    } else {
-                        Ok(Some(&buf[base..base + 10]))
-                    }
-                } else {
-                    Err(Error::Protocol("Int8 column exceeds tuple bounds".into()))
-                }
-            }
-            ColumnType::Float => {
-                if base + 8 <= buf.len() {
-                    // IEEE 754 null sentinel: all 8 bytes 0xFF
-                    if buf[base..base + 8].iter().all(|&b| b == 0xFF) {
-                        Ok(None)
-                    } else {
-                        Ok(Some(&buf[base..base + 8]))
-                    }
-                } else {
-                    Err(Error::Protocol("Float column exceeds tuple bounds".into()))
-                }
-            }
-            ColumnType::SmallFloat => {
-                if base + 4 <= buf.len() {
-                    // IEEE 754 null sentinel: all 4 bytes 0xFF
-                    if buf[base..base + 4].iter().all(|&b| b == 0xFF) {
-                        Ok(None)
-                    } else {
-                        Ok(Some(&buf[base..base + 4]))
-                    }
-                } else {
-                    Err(Error::Protocol("SmallFloat column exceeds tuple bounds".into()))
-                }
-            }
+                Some(_) => Ok(rest.get(..4)),
+                None => Err(Error::Protocol("Date column exceeds tuple bounds".into())),
+            },
+            ColumnType::BigInt | ColumnType::BigSerial => match be_array::<8>(rest) {
+                Some(bytes) if i64::from_be_bytes(bytes) == i64::MIN => Ok(None),
+                Some(_) => Ok(rest.get(..8)),
+                None => Err(Error::Protocol("BigInt column exceeds tuple bounds".into())),
+            },
+            ColumnType::Int8 | ColumnType::Serial8 => match rest.get(..10) {
+                // INT8 NULL sentinel: first 2 bytes are 0
+                Some([0, 0, ..]) => Ok(None),
+                Some(slice) => Ok(Some(slice)),
+                None => Err(Error::Protocol("Int8 column exceeds tuple bounds".into())),
+            },
+            ColumnType::Float => match rest.get(..8) {
+                // IEEE 754 null sentinel: all 8 bytes 0xFF
+                Some(slice) if slice.iter().all(|&b| b == 0xFF) => Ok(None),
+                Some(slice) => Ok(Some(slice)),
+                None => Err(Error::Protocol("Float column exceeds tuple bounds".into())),
+            },
+            ColumnType::SmallFloat => match rest.get(..4) {
+                // IEEE 754 null sentinel: all 4 bytes 0xFF
+                Some(slice) if slice.iter().all(|&b| b == 0xFF) => Ok(None),
+                Some(slice) => Ok(Some(slice)),
+                None => Err(Error::Protocol(
+                    "SmallFloat column exceeds tuple bounds".into(),
+                )),
+            },
             ColumnType::Byte | ColumnType::Text => {
                 // Byte / Text locator descriptor: 56 bytes. Null if bit 0 of byte 39 is set.
-                let len = if col.encoded_length > 0 { col.encoded_length as usize } else { 56 };
-                if base + len <= buf.len() {
-                    if len >= 40 && (buf[base + 39] & 0x01) != 0 {
-                        Ok(None)
-                    } else if let Some(Some(materialized)) = self.materialized_lobs.get(index) {
-                        // Materialized via a separate SQ_FETCHBLOB round-trip -- the real
-                        // bytes, not the opaque locator (see `materialized_lobs`' doc comment).
-                        Ok(Some(materialized.as_slice()))
-                    } else {
-                        Ok(Some(&buf[base..base + len]))
-                    }
+                let len = if col.encoded_length > 0 {
+                    col.encoded_length as usize
                 } else {
-                    Err(Error::Protocol("Byte/Text column exceeds tuple bounds".into()))
+                    56
+                };
+                let Some(locator) = rest.get(..len) else {
+                    return Err(Error::Protocol(
+                        "Byte/Text column exceeds tuple bounds".into(),
+                    ));
+                };
+                if locator.get(39).is_some_and(|&flags| flags & 0x01 != 0) {
+                    Ok(None)
+                } else if let Some(Some(materialized)) = self.materialized_lobs.get(index) {
+                    // Materialized via a separate SQ_FETCHBLOB round-trip -- the real
+                    // bytes, not the opaque locator (see `materialized_lobs`' doc comment).
+                    Ok(Some(materialized.as_slice()))
+                } else {
+                    Ok(Some(locator))
                 }
             }
             _ => {
                 // Generic fallback: check width
                 let width = col.encoded_length as usize;
-                if width > 0 && base + width <= buf.len() {
-                    Ok(Some(&buf[base..base + width]))
+                if width > 0 {
+                    Ok(rest.get(..width))
                 } else {
                     Ok(None)
                 }
@@ -1127,10 +1098,7 @@ impl Row {
 
     /// Returns true if the column value is SQL NULL.
     pub fn is_null(&self, index: usize) -> bool {
-        match self.get_raw_column(index) {
-            Ok(Some(_)) => false,
-            _ => true,
-        }
+        !matches!(self.get_raw_column(index), Ok(Some(_)))
     }
 }
 
@@ -1368,7 +1336,7 @@ mod tests {
         // Column 0: DATE (4 bytes), Column 1: DECIMAL(10, 2) = 42.00, Column 2: DECIMAL(10, 2) = 42.25
         let dec_qual: u16 = (10 << 8) | 2;
         let dec_width = decimal_wire_size(dec_qual).unwrap();
-        let cols = vec![
+        let cols = [
             ColumnInfo::new("created_on", ColumnType::Date, 0, 4, 0, 1),
             ColumnInfo::new("exact_amt", ColumnType::Decimal, 0, u32::try_from(dec_width).unwrap(), 4, 2),
             ColumnInfo::new("frac_amt", ColumnType::Decimal, 0, u32::try_from(dec_width).unwrap(), 4 + u32::try_from(dec_width).unwrap(), 3),

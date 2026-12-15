@@ -104,7 +104,7 @@ impl PreparedStatement {
     /// `is_query()` check. Splitting into this and [`param_types`](Self::param_types)
     /// makes that distinction part of the type instead of a caveat in a doc comment.
     pub fn output_columns(&self) -> Option<&[ColumnInfo]> {
-        self.is_query().then(|| self.columns.as_slice())
+        self.is_query().then_some(self.columns.as_slice())
     }
 
     /// Returns the input parameter type descriptors, or `None` if this statement produces
@@ -114,7 +114,7 @@ impl PreparedStatement {
     /// `build_bind_msg` consults `param_server_type` unconditionally for those, which is
     /// why that lookup stays separate and unguarded by statement type.
     pub fn param_types(&self) -> Option<&[ColumnInfo]> {
-        (!self.is_query()).then(|| self.columns.as_slice())
+        (!self.is_query()).then_some(self.columns.as_slice())
     }
 
     /// Crate-internal raw access to the `SQ_DESCRIBE` field list, regardless of statement

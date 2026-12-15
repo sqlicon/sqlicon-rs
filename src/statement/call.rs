@@ -91,7 +91,8 @@ impl CallStatement {
             return None;
         }
         Some(
-            self.modes[..index]
+            self.modes
+                .get(..index)?
                 .iter()
                 .filter(|m| **m != ParamMode::In)
                 .count(),
