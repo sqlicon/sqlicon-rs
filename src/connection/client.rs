@@ -964,7 +964,23 @@ impl Connection {
             ("".to_string(), msg)
         } else if sqlcode == -368 {
             ("".to_string(), "".to_string())
-        } else if sqlcode == 0 || sqlcode == -937 || sqlcode == 100 {
+        } else if sqlcode == -937 {
+            // User-defined routine error, as captured from Informix 14.10: statement offset,
+            // routine name, SQLSTATE (5 bytes + 1 pad), message. libsqli reads only the last
+            // two and then waits for a phantom message length.
+            self.stream.drain(if remove64k { 4 } else { 2 }).await?;
+            let routine = self.read_str().await?;
+            let mut st = [0u8; 5];
+            self.stream.read_exact(&mut st).await?;
+            self.stream.drain(1).await?;
+            let msg = self.read_str().await?;
+            let msg = if routine.is_empty() {
+                msg
+            } else {
+                format!("{routine}: {msg}")
+            };
+            (String::from_utf8_lossy(&st).to_string(), msg)
+        } else if sqlcode == 0 || sqlcode == 100 {
             let mut st = [0u8; 5];
             self.stream.read_exact(&mut st).await?;
             let msg = self.read_str().await?;
