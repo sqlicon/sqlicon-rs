@@ -6,7 +6,8 @@ edition = "2024"
 [dependencies]
 bytes = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["net", "io-util", "sync", "macros", "rt", "rt-multi-thread", "time"] }
+# signal: Ctrl+C handling in the CLI (signal-hook-registry, already locked via dev "full").
+tokio = { version = "1", features = ["net", "io-util", "sync", "macros", "rt", "rt-multi-thread", "time", "signal"] }
 tracing = "0.1"
 sha2 = "0.10"
 aes-gcm = "0.10"

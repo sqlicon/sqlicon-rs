@@ -2,14 +2,18 @@
 
 use sqlicon_rs::statement::{is_blank_sql, split_complete_statements};
 use sqlicon_rs::{
-    query, ColumnInfo, ColumnType, ConnectParams, Connection, Profile, ProfileStore, QueryResult, Row, SslMode,
+    query, CancelOperation, CancelOutcome, ColumnInfo, ColumnType, ConnectParams, Connection, Profile, ProfileStore,
+    QueryResult, Row, SslMode,
 };
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use tokio::sync::watch;
 
 // Structured exit codes mirroring `libsqli/tools/sqlicon_cli.c`.
 const EXIT_SQL_ERROR: i32 = 1;
@@ -18,6 +22,101 @@ const EXIT_MISUSE: i32 = 3;
 const EXIT_PROFILE_EXISTS: i32 = 4;
 const EXIT_PROFILE_NOT_FOUND: i32 = 5;
 const EXIT_PROFILE_DECRYPT_FAIL: i32 = 6;
+/// A script stopped by Ctrl+C, or a second Ctrl+C while a statement ran (128 + SIGINT).
+const EXIT_INTERRUPTED: i32 = 130;
+
+/// What a Ctrl+C means at the moment it arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptKind {
+    /// No input item is running; scripts stop before their next item.
+    Idle,
+    /// The running item is asked to stop.
+    First,
+    /// A second Ctrl+C while the same item runs: the shell exits.
+    Repeated,
+}
+
+/// Ctrl+C state shared between the signal listener and the shell. The interactive prompt
+/// handles Ctrl+C itself (the terminal is in raw mode there); this covers everything else.
+/// A running SELECT stops after the row it is on and closes its cursor; a running
+/// INSERT/UPDATE/DELETE is canceled with the out-of-band interrupt (`execute_stmt_cancelable`,
+/// libsqli's `sqli_execute_cancelable`); other statements cannot be canceled and finish.
+#[derive(Clone)]
+struct Interrupts {
+    /// Ctrl+C presses since the running item began (or since the last reset).
+    count: Arc<watch::Sender<u32>>,
+    /// An input item (SQL statement or dot command) is running.
+    running: Arc<AtomicBool>,
+}
+
+impl Default for Interrupts {
+    fn default() -> Self {
+        Self {
+            count: Arc::new(watch::Sender::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl Interrupts {
+    /// Replaces the default Ctrl+C action (terminating the process) with [`Self::signal`].
+    fn listen(&self) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                match this.signal() {
+                    InterruptKind::Idle => {}
+                    InterruptKind::First => {
+                        eprintln!(
+                            "\ninterrupt: stopping the statement (press Ctrl+C again to exit)"
+                        );
+                    }
+                    InterruptKind::Repeated => {
+                        eprintln!("\ninterrupted again, exiting");
+                        process::exit(EXIT_INTERRUPTED);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Records one Ctrl+C.
+    fn signal(&self) -> InterruptKind {
+        let mut count = 0;
+        self.count.send_modify(|c| {
+            *c = c.saturating_add(1);
+            count = *c;
+        });
+        match (self.running.load(Ordering::SeqCst), count) {
+            (false, _) => InterruptKind::Idle,
+            (true, 1) => InterruptKind::First,
+            (true, _) => InterruptKind::Repeated,
+        }
+    }
+
+    /// Whether Ctrl+C was pressed since the last [`Self::begin`].
+    fn pending(&self) -> bool {
+        *self.count.borrow() > 0
+    }
+
+    /// Marks an input item as running and forgets earlier presses.
+    fn begin(&self) {
+        self.count.send_replace(0);
+        self.running.store(true, Ordering::SeqCst);
+    }
+
+    /// Marks the running item as finished; a press is still [`Self::pending`] afterwards.
+    fn end(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    /// Resolves at the next Ctrl+C (at once if one is pending).
+    async fn wait(&self) {
+        let mut rx = self.count.subscribe();
+        // The sender lives in `self`, so the channel cannot close while this waits.
+        let _ = rx.wait_for(|c| *c > 0).await;
+    }
+}
 
 fn init_logging(cli_level: Option<&str>) {
     let level_str = cli_level
@@ -120,6 +219,12 @@ Environment (connection operations):
   SQLI_LOG_LEVEL, SQLI_LOG_FILE, SQLI_SSL, SQLI_SSL_VERIFY, SQLI_SSL_CA_FILE,
   SQLI_MODE, SQLI_BAIL (empty values count as unset; options override them)
   Fallbacks: INFORMIXSERVER, CLIENT_LOCALE, DB_LOCALE
+
+Ctrl+C:
+  stops a running SELECT after the current row and cancels a running
+  INSERT/UPDATE/DELETE on the server (the REPL then reconnects; session state
+  is lost); other statements finish. Scripts stop with exit code 130.
+  Pressing Ctrl+C again while a statement runs exits at once.
 "#
     );
 }
@@ -639,6 +744,10 @@ struct ShellRuntime {
     /// Set by [`dot_error!`] while a dot command runs, so it counts as failed for bail and
     /// the exit code.
     dot_failed: bool,
+    /// Ctrl+C state.
+    interrupts: Interrupts,
+    /// Parameters to reconnect with after an interrupt discarded the connection (REPL).
+    reconnect: Option<ConnectParams>,
 }
 
 /// Prints a dot-command error to stderr and marks the running command as failed.
@@ -663,6 +772,8 @@ impl Default for ShellRuntime {
             read_depth: 0,
             conn_profile: None,
             dot_failed: false,
+            interrupts: Interrupts::default(),
+            reconnect: None,
         }
     }
 }
@@ -915,11 +1026,22 @@ async fn render_stream(
 ) -> Result<u64, sqlicon_rs::Error> {
     let mut renderer = RowRenderer::new(rt, stream.columns());
     renderer.begin(out)?;
+    let mut interrupted = false;
     while let Some(row) = stream.next().await? {
         renderer.row(out, &row)?;
+        // Checked between rows only: dropping a fetch in flight would desynchronize the
+        // connection. Closing the cursor afterwards keeps it usable.
+        if rt.interrupts.pending() {
+            interrupted = true;
+            break;
+        }
     }
     let rows = renderer.finish(out)?;
     out.flush()?;
+    if interrupted {
+        stream.close().await?;
+        return Err(sqlicon_rs::Error::Canceled);
+    }
     Ok(rows)
 }
 
@@ -933,7 +1055,7 @@ async fn execute_statement(
     conn: &mut Connection,
     rt: &mut ShellRuntime,
     sql: &str,
-) -> Result<(), sqlicon_rs::Error> {
+) -> Result<(), StatementError> {
     let trimmed = sql.trim();
     if is_blank_sql(trimmed) {
         return Ok(());
@@ -945,11 +1067,15 @@ async fn execute_statement(
         run_query(conn, rt, &stmt)
             .await
             .map(|rows| format!("{rows} row(s)"))
+            .map_err(StatementError::from)
     } else {
-        conn.execute_stmt(&stmt, &[])
+        execute_cancelable(conn, rt, &stmt)
             .await
-            .map(|result| format!("{} row(s) affected", result.rows_affected))
+            .map(|rows| format!("{rows} row(s) affected"))
     };
+    if conn.is_discarded() {
+        return outcome.map(|_| ());
+    }
     let closed = conn.close_statement(stmt.id()).await;
     let summary = outcome?;
     closed?;
@@ -958,6 +1084,85 @@ async fn execute_statement(
         eprintln!("Run Time: {:0.3}s", start.elapsed().as_secs_f64());
     }
     Ok(())
+}
+
+/// Why a SQL statement failed.
+#[derive(Debug)]
+enum StatementError {
+    /// A library error.
+    Sql(sqlicon_rs::Error),
+    /// A failure reported by the cancelable execute, already formatted.
+    Failed(String),
+}
+
+impl From<sqlicon_rs::Error> for StatementError {
+    fn from(e: sqlicon_rs::Error) -> Self {
+        Self::Sql(e)
+    }
+}
+
+impl From<io::Error> for StatementError {
+    fn from(e: io::Error) -> Self {
+        Self::Sql(e.into())
+    }
+}
+
+impl std::fmt::Display for StatementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sql(sqlicon_rs::Error::Canceled) => f.write_str("statement interrupted"),
+            Self::Sql(e) => e.fmt(f),
+            Self::Failed(text) => f.write_str(text),
+        }
+    }
+}
+
+/// Executes a statement that returns no rows. INSERT/UPDATE/DELETE run cancelable, so
+/// Ctrl+C interrupts them on the server (SQLCODE -213); a canceled statement leaves the
+/// connection discarded. Statements the cancel API does not cover (other statement types,
+/// no transaction while autocommit is off, a Unix-socket connection) run normally and
+/// cannot be interrupted.
+async fn execute_cancelable(
+    conn: &mut Connection,
+    rt: &ShellRuntime,
+    stmt: &sqlicon_rs::PreparedStatement,
+) -> Result<i64, StatementError> {
+    let operation = CancelOperation::new();
+    let requester = operation.requester();
+    let result = {
+        let execute = conn.execute_stmt_cancelable(stmt, &[], &operation);
+        tokio::pin!(execute);
+        tokio::select! {
+            result = &mut execute => result,
+            () = rt.interrupts.wait() => {
+                requester.request();
+                execute.await
+            }
+        }
+    };
+    let snapshot = match result {
+        Err(sqlicon_rs::Error::Unsupported(_)) => {
+            return Ok(conn.execute_stmt(stmt, &[]).await?.rows_affected);
+        }
+        other => other?,
+    };
+    let detail = || {
+        snapshot
+            .operation_error
+            .clone()
+            .unwrap_or_else(|| "unknown error".into())
+    };
+    match snapshot.outcome {
+        CancelOutcome::Executed => Ok(snapshot.rows_affected.unwrap_or(0)),
+        CancelOutcome::NotExecuted | CancelOutcome::Interrupted => {
+            Err(sqlicon_rs::Error::Canceled.into())
+        }
+        CancelOutcome::Failed => Err(StatementError::Failed(detail())),
+        CancelOutcome::Unknown => Err(StatementError::Failed(format!(
+            "outcome unknown, the statement may or may not have run: {}",
+            detail()
+        ))),
+    }
 }
 
 /// Opens a cursor on the prepared query, then the output, and renders the rows.
@@ -1025,22 +1230,46 @@ struct ScriptOutcome {
     failed: bool,
     /// `.quit`/`.exit` was given.
     quit: bool,
+    /// Ctrl+C stopped the item or the script (also counts as failed).
+    interrupted: bool,
 }
 
 /// Runs one dot command or SQL statement and prints its error, if any.
 async fn run_item(conn: &mut Connection, rt: &mut ShellRuntime, item: ScriptItem) -> ScriptOutcome {
+    rt.interrupts.begin();
+    let mut outcome = run_item_inner(conn, rt, item).await;
+    rt.interrupts.end();
+    if rt.interrupts.pending() {
+        if !outcome.failed {
+            eprintln!("interrupt: the command could not be canceled and completed");
+        }
+        outcome.failed = true;
+        outcome.interrupted = true;
+    }
+    outcome
+}
+
+async fn run_item_inner(
+    conn: &mut Connection,
+    rt: &mut ShellRuntime,
+    item: ScriptItem,
+) -> ScriptOutcome {
     match item {
         ScriptItem::Dot(line) => {
             rt.dot_failed = false;
             let result = handle_dot_command(conn, rt, &line).await;
             let failed = std::mem::take(&mut rt.dot_failed);
             match result {
-                Ok(quit) => ScriptOutcome { failed, quit },
+                Ok(quit) => ScriptOutcome {
+                    failed,
+                    quit,
+                    ..ScriptOutcome::default()
+                },
                 Err(e) => {
                     eprintln!("error: {e}");
                     ScriptOutcome {
                         failed: true,
-                        quit: false,
+                        ..ScriptOutcome::default()
                     }
                 }
             }
@@ -1051,7 +1280,7 @@ async fn run_item(conn: &mut Connection, rt: &mut ShellRuntime, item: ScriptItem
                 eprintln!("error: {e}");
                 ScriptOutcome {
                     failed: true,
-                    quit: false,
+                    ..ScriptOutcome::default()
                 }
             }
         },
@@ -1060,7 +1289,8 @@ async fn run_item(conn: &mut Connection, rt: &mut ShellRuntime, item: ScriptItem
 
 /// Runs a script line by line (dot commands and SQL in their order, like libsqli's
 /// `execute_stream`), including unterminated SQL at the end. Stops at `.quit`, and at the
-/// first failure while bail is on (a `.bail` in the script takes effect from there).
+/// first failure while bail is on (a `.bail` in the script takes effect from there), and
+/// at Ctrl+C whatever bail says.
 async fn run_script(conn: &mut Connection, rt: &mut ShellRuntime, script: &str) -> ScriptOutcome {
     let mut buffer = StatementBuffer::default();
     let mut total = ScriptOutcome::default();
@@ -1071,15 +1301,36 @@ async fn run_script(conn: &mut Connection, rt: &mut ShellRuntime, script: &str) 
             None => buffer.finish().map(ScriptItem::Sql).into_iter().collect(),
         };
         for item in items {
-            let outcome = run_item(conn, rt, item).await;
+            // A Ctrl+C between items (when none is running) is only seen here.
+            let outcome = if rt.interrupts.pending() {
+                ScriptOutcome {
+                    failed: true,
+                    interrupted: true,
+                    ..ScriptOutcome::default()
+                }
+            } else {
+                run_item(conn, rt, item).await
+            };
             total.failed |= outcome.failed;
-            if outcome.quit || (outcome.failed && rt.bail_on_error) {
+            total.interrupted |= outcome.interrupted;
+            if outcome.quit || outcome.interrupted || (outcome.failed && rt.bail_on_error) {
                 total.quit = outcome.quit;
                 return total;
             }
         }
     }
     total
+}
+
+/// Opens a new connection after an interrupt discarded the old one. Session state (open
+/// transaction, temp tables, `DATABASE`, `SET` options) is lost, which is reported.
+async fn reconnect(rt: &ShellRuntime) -> Result<Connection, String> {
+    let params = rt
+        .reconnect
+        .clone()
+        .ok_or_else(|| "no connection parameters".to_string())?;
+    eprintln!("the interrupt discarded the connection; reconnecting (session state is lost)");
+    Connection::connect(params).await.map_err(|e| e.to_string())
 }
 
 fn format_sql_type(coltype: i32, collength: i32) -> String {
@@ -1443,6 +1694,9 @@ fn handle_dot_command<'a>(
                         rt.read_depth -= 1;
                         // A `.quit` in the file ends only that file, as in libsqli.
                         rt.dot_failed = outcome.failed;
+                        if outcome.interrupted {
+                            eprintln!("interrupt: stopped reading '{arg}'");
+                        }
                     }
                     Err(e) => dot_error!(rt, "error: cannot open script file '{arg}': {e}"),
                 }
@@ -2171,7 +2425,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     };
 
-    let mut conn = match Connection::connect(connect_params).await {
+    let mut conn = match Connection::connect(connect_params.clone()).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: connection failed: {e}");
@@ -2185,6 +2439,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         conn_profile: args.profile.clone().or_else(|| store.default_name.clone()),
         ..ShellRuntime::default()
     };
+    rt.interrupts.listen();
 
     if args.profile_test.is_some() {
         match conn.query("SELECT FIRST 1 tabid FROM systables").await {
@@ -2220,7 +2475,12 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None
     };
     if let Some(script) = script {
-        if run_script(&mut conn, &mut rt, &script).await.failed {
+        let outcome = run_script(&mut conn, &mut rt, &script).await;
+        if outcome.interrupted {
+            eprintln!("interrupted");
+            process::exit(EXIT_INTERRUPTED);
+        }
+        if outcome.failed {
             process::exit(EXIT_SQL_ERROR);
         }
         return Ok(());
@@ -2228,6 +2488,8 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     // The REPL reports errors and goes on, as in libsqli; bail applies to `.read` files.
     rt.bail_on_error = args.bail.unwrap_or(false);
+    // An interrupted INSERT/UPDATE/DELETE discards the connection; the REPL reconnects.
+    rt.reconnect = Some(connect_params);
 
     // Mode: Interactive REPL (rustyline with persistent history and multiline SQL prompts)
     println!(
@@ -2288,8 +2550,20 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         let mut quit = false;
         for item in buffer.push_line(&line) {
-            if run_item(&mut conn, &mut rt, item).await.quit {
+            let outcome = run_item(&mut conn, &mut rt, item).await;
+            if conn.is_discarded() {
+                match reconnect(&rt).await {
+                    Ok(fresh) => conn = fresh,
+                    Err(e) => {
+                        eprintln!("error: reconnect failed: {e}");
+                        process::exit(EXIT_CONN_ERROR);
+                    }
+                }
+            }
+            if outcome.quit {
                 quit = true;
+            }
+            if outcome.quit || outcome.interrupted {
                 break;
             }
         }
@@ -2311,6 +2585,45 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupts_track_presses_per_item() {
+        let interrupts = Interrupts::default();
+        assert!(!interrupts.pending());
+        // Between items a press is only remembered (scripts check it before the next item).
+        assert_eq!(interrupts.signal(), InterruptKind::Idle);
+        assert!(interrupts.pending());
+        // Starting an item forgets it; then the first press stops it, the second exits.
+        interrupts.begin();
+        assert!(!interrupts.pending());
+        assert_eq!(interrupts.signal(), InterruptKind::First);
+        assert_eq!(interrupts.signal(), InterruptKind::Repeated);
+        interrupts.end();
+        assert!(
+            interrupts.pending(),
+            "the item's outcome still sees the press"
+        );
+        assert_eq!(interrupts.signal(), InterruptKind::Idle);
+    }
+
+    #[tokio::test]
+    async fn interrupt_wait_resolves_on_a_pending_press() {
+        let interrupts = Interrupts::default();
+        interrupts.begin();
+        let waiter = tokio::spawn({
+            let interrupts = interrupts.clone();
+            async move { interrupts.wait().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        interrupts.signal();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("wait() must resolve after a press")
+            .unwrap();
+        // Already pending: resolves at once.
+        interrupts.wait().await;
+    }
 
     fn parse(args: &[&str]) -> Result<CliArgs, String> {
         parse_cli_args_from(args.iter().map(|a| a.to_string()))

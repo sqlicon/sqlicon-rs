@@ -33,6 +33,10 @@ pub const SQLI_CLIENT_CAP_1: i32 = 316;
 pub const STMT_UPDATE: u16 = 4;
 pub const STMT_DELETE: u16 = 5;
 pub const STMT_INSERT: u16 = 6;
+/// `DELETE` without a `WHERE` clause (`SQ_DELALL`).
+pub const STMT_DELETE_ALL: u16 = 32;
+/// `UPDATE` without a `WHERE` clause (`SQ_UPDALL`).
+pub const STMT_UPDATE_ALL: u16 = 33;
 pub const STMT_SELECT: u16 = 2;
 /// EXECUTE PROCEDURE/FUNCTION; only a query if it also has output columns (`column_count > 0`).
 pub const STMT_SELECT_RETURNING: u16 = 56;

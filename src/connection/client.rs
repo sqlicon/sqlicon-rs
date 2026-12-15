@@ -3221,7 +3221,11 @@ impl Connection {
     ) -> Result<CancelSnapshot> {
         self.ensure_not_discarded()?;
 
-        if !matches!(stmt.statement_type(), STMT_UPDATE | STMT_DELETE | STMT_INSERT) {
+        // UPDATE/DELETE without WHERE report their own types (libsqli rejects those).
+        if !matches!(
+            stmt.statement_type(),
+            STMT_UPDATE | STMT_DELETE | STMT_INSERT | STMT_UPDATE_ALL | STMT_DELETE_ALL
+        ) {
             return Err(Error::Unsupported(
                 "cancelable execute only supports prepared UPDATE/DELETE/INSERT".into(),
             ));
@@ -3295,9 +3299,12 @@ impl Connection {
             .await;
 
         let mut generated_serial = None;
+        let mut rows_affected = None;
+        let mut isamcode = None;
         let (status_ok, sqlcode, kind, message) = match &turn_result {
             Ok(turn) if turn.saw_done => {
                 generated_serial = turn.generated_serial;
+                rows_affected = Some(turn.rows_affected);
                 (true, None, StatusKind::Ok, None)
             }
             Ok(_) => (
@@ -3306,8 +3313,9 @@ impl Connection {
                 StatusKind::ProtoError,
                 Some("EXECUTE ended without a terminal DONE response".to_string()),
             ),
-            Err(Error::Server { sqlcode, message, .. }) => {
-                (false, Some(*sqlcode), StatusKind::Server, Some(message.clone()))
+            Err(e @ Error::Server { sqlcode, isamcode: isam, .. }) => {
+                isamcode = Some(*isam);
+                (false, Some(*sqlcode), StatusKind::Server, Some(e.to_string()))
             }
             Err(Error::Io(io_err)) => {
                 let kind = if io_err.kind() == std::io::ErrorKind::TimedOut {
@@ -3337,6 +3345,9 @@ impl Connection {
 
         let mut snapshot = operation.finish(outcome, response_unknown, message);
         snapshot.generated_serial = generated_serial;
+        snapshot.rows_affected = rows_affected;
+        snapshot.sqlcode = sqlcode;
+        snapshot.isamcode = isamcode;
         Ok(snapshot)
     }
 

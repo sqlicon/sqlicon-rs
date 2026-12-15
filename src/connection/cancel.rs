@@ -105,8 +105,16 @@ pub struct CancelSnapshot {
     pub send_attempted: bool,
     /// Meaningful only when `send_attempted` is true.
     pub send_failed: bool,
-    /// Description of the local or server error, if any.
+    /// Description of the local or server error, if any (for a server error, the full
+    /// message with SQLCODE, ISAM code and catalog text).
     pub operation_error: Option<String>,
+    /// SQLCODE of a server error (`-213` for [`CancelOutcome::Interrupted`]). Together with
+    /// `isamcode` this mirrors the `diagnostic` of libsqli's `sqli_cancel_snapshot`.
+    pub sqlcode: Option<i32>,
+    /// ISAM code of a server error.
+    pub isamcode: Option<i32>,
+    /// Rows the statement processed; set only for [`CancelOutcome::Executed`].
+    pub rows_affected: Option<i64>,
     /// Interpretation of the execution result.
     pub outcome: CancelOutcome,
     /// The connection is permanently unusable, even if cleanup failed.
